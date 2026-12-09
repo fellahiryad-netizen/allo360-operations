@@ -6183,7 +6183,7 @@ init();
   const NC = "Chargé non renseigné", SC = "Sans compagnie";
   const JOURS_L = ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"];
   const MOIS_L = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
-  const A = { mode: "m", ref: null, du: "", au: "", cie: "all", a: "all", q: "", nP: 200, wait: 0, src: null, D: null, last: null };
+  const A = { mode: "m", ref: null, du: "", au: "", cie: "all", a: "all", q: "", nP: 200, sel: new Set(), selQ: "", wait: 0, src: null, D: null, last: null };
 
   /* ---------- dates (chaînes AAAAMMJJ, calculs en UTC pour éviter tout décalage d'heure) ---------- */
   const pad = n => String(n).padStart(2, "0");
@@ -6244,7 +6244,7 @@ init();
     const blank = lab => ({ lab, n: 0, clo: 0, ref: 0, rem: 0, enc: 0, ann: 0, clp: 0 });
     const ch = new Map(), cies = new Map(), prs = new Map(), tot = blank("Total");
     const cpMois = new Set(Object.keys(CP || {}).map(k => k.slice(0, 7)));
-    const sansCp = new Set(), ciesDispo = new Set();
+    const sansCp = new Set(), ciesDispo = new Set(), chDispo = new Map(), SEL = A.sel, filtre = SEL.size > 0;
     let nSansDt = 0, nSansPr = 0, hasClp = false, nNC = 0;
     const get = (m, k, mk) => { let o = m.get(k); if (!o) m.set(k, o = mk(k)); return o; };
     for (const [id, ym, x] of D) {
@@ -6257,15 +6257,20 @@ init();
       if (A.cie !== "all" && c !== A.cie) continue;
       if (A.a !== "all" && x.a !== A.a) continue;
       const k = cat(x);
-      tot.n++; tot[k]++;
       // chargé d'assistance (créé par / clôturé par)
       if (!cpMois.has(ym)) sansCp.add(ym);
       const doc = CP && CP[`${ym}_${shardOf(id)}`], v = doc && doc.d ? doc.d[id] : null;
       const [cp = "", clp = ""] = v ? String(v).split("|") : [];
-      const kc = nomKey(cp);
+      const kc = nomKey(cp), kcl = nomKey(clp);
+      chDispo.set(kc || NC, (chDispo.get(kc || NC) || 0) + 1);
+      if (filtre && !SEL.has(kc || NC)) { // vue limitée aux chargés choisis : seul « clôturés par lui » compte encore pour eux
+        if (kcl && SEL.has(kcl)) { hasClp = true; get(ch, kcl, blank).clp++; }
+        continue;
+      }
+      tot.n++; tot[k]++;
       if (!kc) nNC++;
       const o = get(ch, kc || NC, blank); o.n++; o[k]++;
-      if (clp) { hasClp = true; get(ch, nomKey(clp), blank).clp++; }
+      if (clp && (!filtre || SEL.has(kcl))) { hasClp = true; get(ch, kcl, blank).clp++; }
       // compagnie
       const oc = get(cies, c, blank); oc.n++; oc[k]++;
       // prestataire
@@ -6276,7 +6281,7 @@ init();
     const cieL = [...cies.values()].sort((a, b) => ordCie(a.lab, b.lab));
     const prL = [...prs.values()].sort((a, b) => b.n - a.n || a.lab.localeCompare(b.lab));
     const prCies = [...new Set(prL.flatMap(p => Object.keys(p.c)))].sort(ordCie);
-    return { f, t, tot, chL, cieL, prL, prCies, sansCp: [...sansCp].sort(), nSansDt, nSansPr, hasClp, nNC, ciesDispo: [...ciesDispo].sort(ordCie) };
+    return { f, t, tot, chL, cieL, prL, prCies, sansCp: [...sansCp].sort(), nSansDt, nSansPr, hasClp, nNC, ciesDispo: [...ciesDispo].sort(ordCie), chDispo: [...chDispo.entries()].sort((a, b) => (a[0] === NC) - (b[0] === NC) || a[0].localeCompare(b[0], "fr")) };
   }
 
   /* ---------- affichage ---------- */
@@ -6340,7 +6345,7 @@ init();
 
   function exporter(R) {
     const per = periodeTxt([R.f, R.t]), r1 = n => Math.round(n * 10) / 10, tr = (a, b) => (b ? r1(100 * a / b) : 0);
-    const syn = [{ "Période": per, "Du": isoOf(R.f), "Au": isoOf(R.t), "Compagnie": A.cie === "all" ? "Toutes" : A.cie, "Activité": A.a === "all" ? "Toutes" : ACTS[A.a], "Dossiers créés": R.tot.n, "Clôturés": R.tot.clo, "Refusés": R.tot.ref, "Remboursés": R.tot.rem, "En cours": R.tot.enc, "Annulés / autres": R.tot.ann, "Taux de refus %": tr(R.tot.ref, R.tot.n) }];
+    const syn = [{ "Période": per, "Du": isoOf(R.f), "Au": isoOf(R.t), "Compagnie": A.cie === "all" ? "Toutes" : A.cie, "Activité": A.a === "all" ? "Toutes" : ACTS[A.a], "Chargés": A.sel.size ? [...A.sel].join(", ") : "Tous", "Dossiers créés": R.tot.n, "Clôturés": R.tot.clo, "Refusés": R.tot.ref, "Remboursés": R.tot.rem, "En cours": R.tot.enc, "Annulés / autres": R.tot.ann, "Taux de refus %": tr(R.tot.ref, R.tot.n) }];
     const ch = R.chL.map(o => Object.assign({ "Chargé d'assistance": o.lab, "Créés": o.n }, ...ST.map(s => ({ [s.lab]: o[s.k] })), { "Taux de refus %": tr(o.ref, o.n) }, R.hasClp ? { "Clôturés par lui": o.clp } : {}));
     const ci = [...R.cieL, R.tot].map((o, i, L) => Object.assign({ "Compagnie": i === L.length - 1 ? "Total" : o.lab, "Dossiers": o.n }, ...["clo", "rem", "enc", "ref", "ann"].map(k => ({ [ST_CIE[k]]: o[k], [`${ST_CIE[k]} %`]: tr(o[k], o.n) }))));
     const pr = R.prL.map(p => Object.assign({ "Prestataire": p.lab }, ...R.prCies.map(c => ({ [c]: p.c[c] || 0 })), { "Total": p.n }));
@@ -6386,8 +6391,10 @@ init();
         ${nav}
         <select id="actCie" aria-label="Compagnie"><option value="all">Toutes compagnies</option>${R.ciesDispo.map(c => `<option value="${esc(c)}"${A.cie === c ? " selected" : ""}>${esc(c)}</option>`).join("")}</select>
         ${seg("actA", [["all", "Toutes activités"], ["leger", "Léger"], ["lourd", "Lourd"]], A.a)}
+        ${chSel(R)}
         <span class="spacer"></span><button class="btn dl-only" id="actX">Exporter en Excel</button>
       </div>
+      ${A.sel.size ? `<div class="act-warn" style="background:rgba(31,157,107,.10);border-color:rgba(31,157,107,.45)">🔒 Vue limitée à ${A.sel.size === 1 ? "un chargé" : A.sel.size + " chargés"} : <b>${[...A.sel].map(esc).join(", ")}</b>. Les chiffres des autres chargés sont masqués, et tous les totaux ne portent que sur ces dossiers. <button class="btn sm" id="actSelX">Revenir à tous les chargés</button></div>` : ""}
       ${warn.map(w => `<div class="act-warn">${w}</div>`).join("")}
       <div class="kpis">
         <div class="kpi"><b>${fmt(T.n)}</b><span>dossiers créés</span></div>
@@ -6412,10 +6419,39 @@ init();
     if (au) au.onchange = () => { A.au = au.value; render(); };
     const sc = body.querySelector("#actCie"); if (sc) sc.onchange = () => { A.cie = sc.value; render(); };
     body.querySelectorAll("#actA button").forEach(b => b.onclick = () => { A.a = b.dataset.v; render(); });
+    bindSel(body);
     const bx = body.querySelector("#actX"); if (bx) { bx.hidden = !downloads; bx.onclick = () => exporter(R); }
     if (T.n) bindPr(body, R);
   }
 
+
+  /** Sélecteur de chargés d'assistance (un, deux ou plusieurs) : la page ne montre alors que leurs chiffres. */
+  function chSel(R) {
+    const n = A.sel.size, lab = n ? (n === 1 ? [...A.sel][0] : `${n} chargés choisis`) : "Tous les chargés";
+    const q = norm(A.selQ);
+    const L = R.chDispo;
+    return `<details class="act-chs" id="actChs"${A.selOpen ? " open" : ""}><summary class="btn">👤 ${esc(lab)} ▾</summary>
+      <div class="act-chs-p"><input type="search" id="actChQ" placeholder="Rechercher un chargé" value="${esc(A.selQ)}">
+        <div class="act-chs-l">${L.map(([k, c]) => `<label style="${q && !norm(k).includes(q) ? "display:none" : ""}"><input type="checkbox" data-ch="${esc(k)}"${A.sel.has(k) ? " checked" : ""}> ${esc(k)} <small class="muted">(${fmt(c)})</small></label>`).join("") || `<small class="muted">Aucun chargé sur cette période</small>`}</div>
+        <div style="display:flex;gap:6px;justify-content:flex-end;margin-top:8px"><button class="btn sm" id="actChTous">Tous les chargés</button><button class="btn sm pri" id="actChOk">Afficher</button></div></div></details>`;
+  }
+  function bindSel(body) {
+    const d = body.querySelector("#actChs"); if (!d) return;
+    if (!document.getElementById("actChsCss")) { const st = document.createElement("style"); st.id = "actChsCss"; st.textContent = `
+      #tab-act .act-chs{position:relative}#tab-act .act-chs>summary{list-style:none;cursor:pointer}#tab-act .act-chs>summary::-webkit-details-marker{display:none}
+      #tab-act .act-chs-p{position:absolute;z-index:30;top:calc(100% + 6px);left:0;width:300px;max-width:86vw;padding:10px;border-radius:12px;background:var(--card,#fff);border:1px solid var(--line);box-shadow:0 12px 30px rgba(0,0,0,.25)}
+      #tab-act .act-chs-p input[type=search]{width:100%;margin-bottom:8px}
+      #tab-act .act-chs-l{max-height:280px;overflow:auto;display:flex;flex-direction:column;gap:4px}
+      #tab-act .act-chs-l label{display:flex;gap:6px;align-items:center;cursor:pointer;font-size:13.5px}`; document.head.appendChild(st); }
+    d.ontoggle = () => { A.selOpen = d.open; if (d.open) { const qi = d.querySelector("#actChQ"); if (qi) qi.focus(); } };
+    const qi = d.querySelector("#actChQ");
+    if (qi) qi.oninput = () => { A.selQ = qi.value; const q = norm(qi.value); d.querySelectorAll(".act-chs-l label").forEach(l => { l.style.display = !q || norm(l.textContent).includes(q) ? "" : "none"; }); };
+    const ok = d.querySelector("#actChOk");
+    if (ok) ok.onclick = e => { e.preventDefault(); A.sel = new Set([...d.querySelectorAll("input[data-ch]:checked")].map(c => c.dataset.ch)); A.selOpen = false; A.nP = 200; render(); };
+    const tous = d.querySelector("#actChTous");
+    if (tous) tous.onclick = e => { e.preventDefault(); A.sel = new Set(); A.selOpen = false; render(); };
+    const x = body.querySelector("#actSelX"); if (x) x.onclick = () => { A.sel = new Set(); render(); };
+  }
   const sw = window.switchTab;
   window.switchTab = switchTab = function (t) {
     const sec = document.getElementById("tab-act");
@@ -6437,6 +6473,7 @@ init();
   window.APP360 = A;
 
   /* ---------- utilitaires ---------- */
+  const isAdm = () => state.role === "admin";
   const canW = () => typeof tabLevel === "function" && tabLevel("app") === "w" && state.canWrite !== false;
   const wLab = c => WNAME[c] ? `${c} - ${WNAME[c]}` : "";
   const clean = s => String(s ?? "").replace(/\s+/g, " ").trim();
@@ -6510,7 +6547,7 @@ init();
         <input type="search" id="appQ" placeholder="Rechercher un nom, un prénom, une adresse mail" style="min-width:300px" value="${esc(A.q)}">
         <select id="appW" aria-label="Wilaya">${opts}</select>
         <span class="spacer"></span>
-        ${W ? `<button class="btn w-only" id="appImp">Importer un fichier Excel</button>` : ""}
+        ${W && isAdm() ? `<button class="btn w-only" id="appImp">Importer un fichier Excel</button>` : ""}
         <button class="btn dl-only" id="appX">Exporter en Excel</button>
         ${W ? `<button class="btn pri w-only" id="appAdd">+ Ajouter un prestataire</button>` : ""}
       </div>
@@ -6522,7 +6559,7 @@ init();
             return `<tr data-id="${esc(x.id)}"><td class="app-wil">${esc(wLab(x.wilaya) || "—")}</td><td><b>${esc(x.nom)}</b>${x.note ? `<br><small class="muted">${esc(x.note)}</small>` : ""}</td><td>${esc(x.prenom)}</td><td>${esc(x.email)}</td>
               <td style="white-space:nowrap"><span class="app-mdp">${x.mdp ? (vis ? esc(x.mdp) : "••••••") : `<span class="muted">non renseigné</span>`}</span>
                 ${x.mdp ? `<button class="btn sm app-ic" data-eye="${esc(x.id)}" title="${vis ? "Masquer" : "Afficher"} le mot de passe" aria-label="${vis ? "Masquer" : "Afficher"} le mot de passe">👁</button> <button class="btn sm app-ic" data-cp="${esc(x.id)}" title="Copier le mot de passe" aria-label="Copier le mot de passe">📋</button>` : ""}</td>
-              ${W ? `<td class="act w-only"><button class="btn sm app-ic" data-ed="${esc(x.id)}" title="Modifier" aria-label="Modifier">✏️</button> <button class="btn sm danger app-ic" data-del="${esc(x.id)}" title="Supprimer" aria-label="Supprimer">🗑</button></td>` : ""}</tr>`; }).join("")}
+              ${W ? `<td class="act w-only"><button class="btn sm app-ic" data-ed="${esc(x.id)}" title="Modifier" aria-label="Modifier">✏️</button>${isAdm() ? ` <button class="btn sm danger app-ic" data-del="${esc(x.id)}" title="Supprimer" aria-label="Supprimer">🗑</button>` : ""}</td>` : ""}</tr>`; }).join("")}
           ${!L.length ? `<tr><td colspan="${W ? 6 : 5}" class="empty"><b>Aucun compte ne correspond</b>Modifiez la recherche ou la wilaya.</td></tr>` : ""}</tbody>`
           : `<tbody><tr><td class="empty" style="white-space:normal"><b>Aucun compte enregistré</b>${W ? "Ajoutez les prestataires un par un ou importez le fichier Excel des comptes (colonnes NOM, PRENOM, WILAYA, Adresse mail, MDP)." : "L'administrateur n'a pas encore enregistré les comptes de l'application."}</td></tr></tbody>`}</table></div>
       </div>`;
@@ -6617,7 +6654,7 @@ init();
     d.showModal(); $d("#appFN").focus();
   }
   async function remove(x) {
-    if (!x || !canW()) return;
+    if (!x || !canW() || !isAdm()) return;
     if (!await ask(`Supprimer le compte de ${clean(x.prenom + " " + x.nom)} (${x.email}) ? Le prestataire ne figurera plus dans cette liste.`, { title: "Supprimer un compte", ok: "Supprimer" })) return;
     try {
       await del(x.id); A.shown.delete(x.id);
@@ -6628,7 +6665,7 @@ init();
 
   /* ---------- import Excel ---------- */
   function pickFile() {
-    if (!canW()) return;
+    if (!canW() || !isAdm()) return;
     const inp = document.createElement("input"); inp.type = "file"; inp.accept = ".xlsx,.xls,.xlsm,.csv";
     inp.onchange = async () => { const f = inp.files && inp.files[0]; if (!f) return; try { await importFile(f.name, await f.arrayBuffer()); } catch (e) { toast("Lecture du fichier impossible : " + ((e && e.message) || e)); } };
     inp.click();
