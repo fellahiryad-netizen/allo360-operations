@@ -669,6 +669,7 @@ const CONFIG = {
     <div class="tblhead"><h2>Sinistres par mois</h2><span class="muted">total et remboursements (clients non pris en charge)</span></div>
     <div class="chart" id="sinChart"></div>
   </div>
+  <div class="card" style="margin-top:14px" id="sinMens"></div>
   <div class="card" style="margin-top:14px" id="sinDB"></div>
   <div class="card" style="margin-top:14px" id="ctrlCard"></div>
   <div class="card" style="margin-top:14px" id="cieCard"></div>
@@ -6169,6 +6170,65 @@ init();
   window.renderStCie = render;
 })();
 
+</script>
+<script id="sinmens360">/* Sinistralité mensuelle : un tableau mois par mois, toutes compagnies ou une seule. */
+(function () {
+  const S = { y: null, cie: "all", a: "all" };
+  const MOISL = ["Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre"];
+  /** Totaux d'un mois (nb, remboursés, en cours, montant, léger, lourd) pour la compagnie et l'activité choisies. */
+  function agg(m) {
+    const o = { t: 0, r: 0, e: 0, m: 0, leger: 0, lourd: 0, ok: false };
+    if (!m) return o;
+    let src;
+    if (S.cie === "all") src = m.cellules ? [m.cellules] : [];
+    else src = m.cc && m.cc[S.cie] ? [m.cc[S.cie]] : [];
+    for (const ws of src) for (const acts of Object.values(ws)) for (const [a, v] of Object.entries(acts)) {
+      if (S.a !== "all" && a !== S.a) continue;
+      o.t += +v.t || 0; o.r += +v.r || 0; o.e += +v.e || 0; o.m += +v.m || 0; o.ok = true;
+      if (a === "lourd") o.lourd += +v.t || 0; else o.leger += +v.t || 0;
+    }
+    return o;
+  }
+  function cies() { const s = new Set(); Object.values(state.months || {}).forEach(m => Object.keys(m.cc || {}).forEach(c => s.add(c))); return [...s].sort((a, b) => (typeof ordCie === "function" ? ordCie(a, b) : a.localeCompare(b))); }
+  function data() {
+    const Y = S.y, L = [];
+    for (let mo = 1; mo <= 12; mo++) {
+      const m = state.months[mkey(Y, mo)], p = state.months[mkey(Y - 1, mo)];
+      if (!m) continue;
+      const a = agg(m), b = agg(p);
+      L.push({ mo, ...a, n1: p ? b.t : null });
+    }
+    return L;
+  }
+  const evo = (a, b) => (a == null || !b) ? "" : `<span style="color:${a > b ? "var(--crit)" : "var(--leger)"}">${a >= b ? "+" : ""}${pct((a - b) / b)}</span>`;
+  function render() {
+    const el = document.getElementById("sinMens"); if (!el) return;
+    const ys = [...new Set(Object.values(state.months || {}).map(m => +m.annee))].filter(Boolean).sort((a, b) => b - a);
+    if (!ys.length) { el.innerHTML = `<div class="tblhead"><h2>Sinistralité mensuelle</h2></div><div class="empty">Importez la sinistralité pour obtenir le tableau mensuel.</div>`; return; }
+    if (!S.y || !ys.includes(S.y)) S.y = ys[0];
+    const C = cies(); if (S.cie !== "all" && !C.includes(S.cie)) S.cie = "all";
+    const L = data(), tot = L.reduce((s, x) => { for (const k of ["t", "r", "e", "m", "leger", "lourd"]) s[k] += x[k]; if (x.n1 != null) { s.n1 += x.n1; s.hasN1 = true; } return s; }, { t: 0, r: 0, e: 0, m: 0, leger: 0, lourd: 0, n1: 0, hasN1: false });
+    const nb = L.filter(x => x.t).length || 1;
+    const opt = (v, l, cur) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`;
+    el.innerHTML = `<div class="tblhead"><h2>Sinistralité mensuelle</h2><span class="muted">${S.cie === "all" ? "toutes les compagnies" : esc(S.cie)}${S.a === "all" ? "" : " · " + (S.a === "lourd" ? "lourd" : "léger")}, ${S.y}</span><span class="spacer"></span>
+        <select id="smY">${ys.map(y => opt(y, y, S.y)).join("")}</select>
+        <select id="smC">${opt("all", "Toutes les compagnies", S.cie)}${C.map(c => opt(c, c, S.cie)).join("")}</select>
+        <select id="smA">${opt("all", "Léger + lourd", S.a)}${opt("leger", "Léger", S.a)}${opt("lourd", "Lourd", S.a)}</select>
+        <button class="btn sm dl-only" id="smX">Exporter en Excel</button></div>
+      <div class="tblwrap"><table><thead><tr><th>Mois</th><th class="n">Sinistres</th><th class="n">Léger</th><th class="n">Lourd</th><th class="n">Remboursés</th><th class="n">Taux remb.</th><th class="n">En cours</th><th class="n">Montant (DA)</th><th class="n">Coût moyen</th><th class="n">Évol. / mois préc.</th><th class="n">Même mois ${S.y - 1}</th><th class="n">Évol. / ${S.y - 1}</th></tr></thead>
+      <tbody>${L.map((x, i) => `<tr><td><b>${MOISL[x.mo - 1]}</b></td><td class="n"><b>${fmt(x.t)}</b></td><td class="n">${fmt(x.leger)}</td><td class="n">${fmt(x.lourd)}</td><td class="n">${fmt(x.r)}</td><td class="n">${x.t ? pct(x.r / x.t) : "—"}</td><td class="n">${fmt(x.e)}</td><td class="n">${fmt(Math.round(x.m))}</td><td class="n">${x.t ? fmt(Math.round(x.m / x.t)) : "—"}</td><td class="n">${i ? evo(x.t, L[i - 1].t) : ""}</td><td class="n">${x.n1 == null ? "—" : fmt(x.n1)}</td><td class="n">${evo(x.t, x.n1)}</td></tr>`).join("")}</tbody>
+      <tfoot><tr style="font-weight:700"><td>Total ${S.y}</td><td class="n">${fmt(tot.t)}</td><td class="n">${fmt(tot.leger)}</td><td class="n">${fmt(tot.lourd)}</td><td class="n">${fmt(tot.r)}</td><td class="n">${tot.t ? pct(tot.r / tot.t) : "—"}</td><td class="n">${fmt(tot.e)}</td><td class="n">${fmt(Math.round(tot.m))}</td><td class="n">${tot.t ? fmt(Math.round(tot.m / tot.t)) : "—"}</td><td></td><td class="n">${tot.hasN1 ? fmt(tot.n1) : "—"}</td><td class="n">${tot.hasN1 ? evo(tot.t, tot.n1) : ""}</td></tr>
+      <tr class="muted"><td>Moyenne mensuelle</td><td class="n">${fmt(Math.round(tot.t / nb))}</td><td class="n">${fmt(Math.round(tot.leger / nb))}</td><td class="n">${fmt(Math.round(tot.lourd / nb))}</td><td class="n">${fmt(Math.round(tot.r / nb))}</td><td></td><td></td><td class="n">${fmt(Math.round(tot.m / nb))}</td><td></td><td></td><td></td><td></td></tr></tfoot></table></div>
+      <p class="note" style="padding:0 14px 14px">Chiffres tirés des mois enregistrés (base sinistres). Le mois en cours est partiel tant que l'extraction du mois n'est pas complète. « Même mois ${S.y - 1} » compare au même mois de l'année précédente quand il est en base.</p>`;
+    const on = (id, f) => { const n = document.getElementById(id); if (n) n.onchange = () => { f(n.value); render(); }; };
+    on("smY", v => S.y = +v); on("smC", v => S.cie = v); on("smA", v => S.a = v);
+    const x = document.getElementById("smX");
+    if (x) x.onclick = () => saveXlsx(`sinistralite_mensuelle_${S.cie === "all" ? "toutes" : S.cie}_${S.y}.xlsx`, [["Sinistralité mensuelle", [...L.map(r => ({ "Mois": MOISL[r.mo - 1], "Sinistres": r.t, "Léger": r.leger, "Lourd": r.lourd, "Remboursés": r.r, "En cours": r.e, "Montant (DA)": Math.round(r.m), "Coût moyen (DA)": r.t ? Math.round(r.m / r.t) : "", [`Même mois ${S.y - 1}`]: r.n1 ?? "" })), { "Mois": "Total", "Sinistres": tot.t, "Léger": tot.leger, "Lourd": tot.lourd, "Remboursés": tot.r, "En cours": tot.e, "Montant (DA)": Math.round(tot.m), "Coût moyen (DA)": tot.t ? Math.round(tot.m / tot.t) : "", [`Même mois ${S.y - 1}`]: tot.hasN1 ? tot.n1 : "" }]]]);
+  }
+  window.renderSinMens = render;
+  const rc = window.renderCie;
+  if (typeof rc === "function") window.renderCie = renderCie = function () { const r = rc.apply(this, arguments); try { render(); } catch (e) { console.warn(e); } return r; };
+})();
 </script>
 <script id="act360">
 /* ================= Allo360 · activité du plateau d'assistance =================
