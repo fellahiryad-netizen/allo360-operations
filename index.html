@@ -582,6 +582,7 @@ const CONFIG = {
       <button role="tab" data-tab="immat" aria-selected="false" title="Immatriculations"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="7" width="19" height="10" rx="2"/><path d="M6 12h3M11 12h2M15 12h3"/></svg><span class="lbl">Immatriculations</span></button>
       <div class="grp">Administration</div>
       <button role="tab" data-tab="regles" aria-selected="false" title="Règles de calcul"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h11l3 3v13H5z"/><path d="M8 10h8M8 14h8M8 18h5"/></svg><span class="lbl">Règles de calcul</span></button>
+      <button role="tab" data-tab="mon" aria-selected="false" title="Monitoring : vitesse de la plateforme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span class="lbl">Monitoring</span></button>
       <button role="tab" data-tab="hist" aria-selected="false" title="Historique" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="lbl">Historique</span></button>
       <button role="tab" data-tab="acces" aria-selected="false" title="Accès" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg><span class="lbl">Comptes</span></button>
     </nav>
@@ -682,6 +683,7 @@ const CONFIG = {
 
 <section id="tab-stcie" hidden><div id="stcieBody"></div></section>
 <section id="tab-act" hidden><div id="actBody"></div></section>
+<section id="tab-mon" hidden><div id="monBody" style="padding:18px"></div></section>
 <section id="tab-app" hidden><div id="appBody"></div></section>
 <section id="tab-bwil" hidden>
   <div class="bar">
@@ -4958,7 +4960,7 @@ function tabLevel(tab, r = state.role) {
 function tabAllowed(tab, r = state.role) { return tabLevel(tab, r) !== "0"; }
 // anciens profils (Assistance, Bris de glace, Assistance et BDG) : règles d'origine, inchangées
 function legacyAllowed(tab, r) {
-  if (tab === "hist" || tab === "app") return false;
+  if (tab === "hist" || tab === "app" || tab === "mon") return false;
   if (r === "none" || r === "loading") return tab === "wait";
   if (tab === "regles") return true;
   if (tab === "wait" || tab === "acces") return false;
@@ -6228,6 +6230,75 @@ init();
   window.renderSinMens = render;
   const rc = window.renderCie;
   if (typeof rc === "function") window.renderCie = renderCie = function () { const r = rc.apply(this, arguments); try { render(); } catch (e) { console.warn(e); } return r; };
+})();
+</script>
+<script id="mon360">/* Monitoring : vitesse de la plateforme et volume des données. */
+(function () {
+  const M = { res: null, run: false, stats: null, err: "" };
+  const badge = ms => ms == null ? "—" : `<b style="color:${ms < 400 ? "#1F9D6B" : ms < 1200 ? "#B45309" : "#C2410C"}">${fmt(Math.round(ms))} ms</b>`;
+  const etat = ms => ms == null ? "" : ms < 400 ? "rapide" : ms < 1200 ? "correct" : "lent";
+  const mo = o => (o / 1048576).toLocaleString("fr-FR", { maximumFractionDigits: 1 }) + " Mo";
+  const cli = () => (typeof SB !== "undefined" && SB) ? SB : null;
+  async function chrono(f) { const t = performance.now(); await f(); return performance.now() - t; }
+  async function test() {
+    const sb = cli(); if (!sb) return;
+    M.run = true; render();
+    const T = [
+      ["Lecture d'un petit document (réglages)", () => sb.from("docs").select("id").eq("collection", "config").limit(1)],
+      ["Une page de dossiers sinistres (10 lots)", () => sb.from("docs").select("id,data").eq("collection", "dossiers").order("id").range(0, 9)],
+      ["Totaux d'un mois", () => sb.from("docs").select("id,data").eq("collection", "sinistres").order("id", { ascending: false }).limit(1)],
+      ["Liste des prestataires", () => sb.from("docs").select("id").eq("collection", "prestataires")],
+    ];
+    const out = [];
+    for (const [l, f] of T) {
+      const v = [];
+      for (let i = 0; i < 3; i++) { try { const ms = await chrono(async () => { const r = await f(); if (r.error) throw r.error; }); v.push(ms); } catch (e) { v.push(null); } }
+      const ok = v.filter(x => x != null).sort((a, b) => a - b);
+      out.push({ l, ms: ok.length ? ok[Math.floor(ok.length / 2)] : null, err: ok.length < v.length });
+    }
+    M.res = { le: new Date(), out }; M.run = false; render();
+  }
+  async function stats() {
+    const sb = cli(); if (!sb || state.role !== "admin") return;
+    try { const { data, error } = await sb.rpc("stats_plateforme"); if (error) throw error; M.stats = data; M.err = ""; } catch (e) { M.err = e.message || String(e); }
+    render();
+  }
+  function render() {
+    const el = document.getElementById("monBody"); if (!el || document.getElementById("tab-mon").hidden) return;
+    const sb = cli(), nav = performance.getEntriesByType ? performance.getEntriesByType("navigation")[0] : null;
+    const cx = navigator.connection || {};
+    const charge = nav ? nav.duration || (nav.loadEventEnd - nav.startTime) : null;
+    const nbRes = performance.getEntriesByType ? performance.getEntriesByType("resource").filter(r => /supabase\.co/.test(r.name)) : [];
+    const lents = nbRes.filter(r => r.duration > 1500).length, moy = nbRes.length ? nbRes.reduce((s, r) => s + r.duration, 0) / nbRes.length : null;
+    const S = M.stats;
+    el.innerHTML = `
+    <div class="tblhead" style="padding:0 0 8px"><h2>Monitoring de la plateforme</h2><span class="muted">vitesse vue depuis ce poste et volume des données</span></div>
+    ${!sb ? `<div class="card" style="padding:14px">Le test de vitesse est disponible sur la version en ligne (lien Vercel).</div>` : `
+    <div class="card" style="padding:14px;margin-bottom:14px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><b>Test de vitesse</b><span class="muted">${M.res ? "dernier test à " + M.res.le.toLocaleTimeString("fr-FR") : "mesure le temps de réponse du serveur depuis ce poste"}</span><span class="spacer" style="flex:1"></span><button class="btn pri" id="monTest"${M.run ? " disabled" : ""}>${M.run ? "Test en cours…" : "⏱ Lancer le test"}</button></div>
+      ${M.res ? `<div class="tblwrap" style="margin-top:10px"><table><thead><tr><th>Opération</th><th class="n">Temps (médiane de 3)</th><th>État</th></tr></thead><tbody>${M.res.out.map(x => `<tr><td>${esc(x.l)}</td><td class="n">${badge(x.ms)}</td><td>${x.err ? "<b style='color:#C2410C'>erreur</b>" : etat(x.ms)}</td></tr>`).join("")}</tbody></table></div>
+      <p class="note" style="margin:8px 0 0">Repères : moins de 400 ms rapide, jusqu'à 1,2 s correct, au-delà lent. Si tout est lent sur un seul poste, c'est sa connexion ; si c'est lent partout, prévenez l'administrateur.</p>` : ""}
+    </div>`}
+    <div class="kpis" style="margin-bottom:14px">
+      <div class="kpi"><span>Ouverture de la page</span><b>${charge ? (charge / 1000).toLocaleString("fr-FR", { maximumFractionDigits: 1 }) + " s" : "—"}</b></div>
+      <div class="kpi"><span>Requêtes au serveur (cette session)</span><b>${fmt(nbRes.length)}</b></div>
+      <div class="kpi"><span>Temps moyen d'une requête</span><b>${moy == null ? "—" : fmt(Math.round(moy)) + " ms"}</b></div>
+      <div class="kpi"><span>Requêtes lentes (&gt; 1,5 s)</span><b style="color:${lents ? "#C2410C" : "inherit"}">${fmt(lents)}</b></div>
+      <div class="kpi"><span>Connexion du poste</span><b>${cx.effectiveType ? esc(String(cx.effectiveType).toUpperCase()) + (cx.downlink ? " · " + cx.downlink + " Mb/s" : "") : "—"}</b></div>
+    </div>
+    ${state.role === "admin" && sb ? `<div class="card" style="padding:14px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><b>Volume des données</b><span class="spacer" style="flex:1"></span><button class="btn" id="monStats">↻ Actualiser</button></div>
+      ${M.err ? `<p style="color:#C2410C">${esc(M.err)}</p>` : ""}
+      ${S && S.db ? `<p class="muted" style="margin:6px 0">Base : <b>${mo(S.db)}</b> sur 500 Mo du forfait gratuit (${pct(S.db / 524288000)}) · données Allo360 : ${mo(S.docs)} · ${fmt(S.comptes)} comptes</p>
+      <div class="tblwrap"><table><thead><tr><th>Collection</th><th class="n">Documents</th><th class="n">Taille</th><th>Dernière modification</th></tr></thead><tbody>${(S.cols || []).map(c => `<tr><td>${esc(c.c)}</td><td class="n">${fmt(c.n)}</td><td class="n">${mo(c.o)}</td><td>${c.maj ? new Date(c.maj).toLocaleString("fr-FR") : ""}</td></tr>`).join("")}</tbody></table></div>` : `<p class="muted">Chargement…</p>`}
+    </div>` : ""}`;
+    const b = document.getElementById("monTest"); if (b) b.onclick = test;
+    const s = document.getElementById("monStats"); if (s) s.onclick = stats;
+    if (state.role === "admin" && sb && !S && !M.err && !M.ask) { M.ask = true; stats(); }
+  }
+  window.renderMon = render;
+  const sw = window.switchTab;
+  window.switchTab = switchTab = function (t) { const r = sw.apply(this, arguments); const s = document.getElementById("tab-mon"); if (s) s.hidden = t !== "mon"; if (t === "mon") setTimeout(render, 0); return r; };
 })();
 </script>
 <script id="act360">
