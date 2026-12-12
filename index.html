@@ -5094,8 +5094,87 @@ function sbErr(error) {
   const e = new Error(error.message || "Erreur"); e.code = error.code === "42501" || /row-level security|permission/i.test(error.message || "") ? "permission-denied" : (error.code || "unknown");
   return e;
 }
+/* ---------- cache local persistant des grosses collections (IndexedDB) ----------
+   Une base par compte (clé = identifiant du compte), effacée à la déconnexion et à l'ouverture d'un autre compte.
+   Seules les collections de LC.COLS y vont : jamais appprest (mots de passe), comptes ni config.
+   Chaque document garde sa date de modification (maj) : au démarrage, la liste légère (id, maj) suffit pour ne
+   retélécharger que les documents nouveaux ou modifiés. Toute erreur (navigation privée, quota, IndexedDB absent) :
+   repli silencieux sur le téléchargement normal. Une copie de plus de 24 h est retéléchargée (filet de sécurité). */
+const LC = (() => {
+  const PFX = "allo360-cache-", TTL = 24 * 3600e3, COLS = new Set(["dossiers", "doscp", "dosnoms", "prodpol", "bdg", "sinistres"]);
+  let uid = null, dbp = null, conn = null;
+  const tmo = (p, ms, v) => Promise.race([p, new Promise(r => setTimeout(() => r(v), ms))]);
+  // registre des bases créées sur ce poste : indexedDB.databases() manque sur certains navigateurs (Firefox < 126), le cache d'un autre compte doit pourtant être effacé
+  const REG = "allo360-cache-bases", reg = () => { try { const v = JSON.parse(localStorage.getItem(REG) || "[]"); return Array.isArray(v) ? v.filter(n => typeof n === "string" && n.startsWith(PFX)) : []; } catch (e) { return []; } };
+  const regSet = L => { try { L.length ? localStorage.setItem(REG, JSON.stringify([...new Set(L)])) : localStorage.removeItem(REG); } catch (e) { } };
+  const idb = () => { try { return typeof indexedDB !== "undefined" && indexedDB ? indexedDB : null; } catch (e) { return null; } };
+  function open() {
+    if (!uid || !idb()) return Promise.resolve(null);
+    if (dbp) return dbp;
+    const u = uid;
+    dbp = tmo(new Promise(res => {
+      try {
+        regSet([...reg(), PFX + u]); const r = idb().open(PFX + u, 1);
+        r.onupgradeneeded = () => { const d = r.result; if (!d.objectStoreNames.contains("docs")) d.createObjectStore("docs", { keyPath: "k" }).createIndex("c", "c"); };
+        r.onsuccess = () => { const d = r.result; if (uid !== u) { try { d.close(); } catch (e) { } res(null); return; } conn = d; d.onversionchange = () => { try { d.close(); } catch (e) { } if (conn === d) { conn = null; dbp = Promise.resolve(null); } }; res(d); };
+        r.onerror = () => res(null); r.onblocked = () => res(null);
+      } catch (e) { res(null); }
+    }), 4000, null);
+    return dbp;
+  }
+  /** Transaction protégée : résultat de fn, ou null en cas d'erreur ou de lenteur anormale. */
+  async function tx(mode, fn, ms = 15000) {
+    const d = await open(); if (!d) return null;
+    return tmo(new Promise(res => { try { const t = d.transaction("docs", mode), out = fn(t.objectStore("docs")); t.oncomplete = () => res(out()); t.onerror = t.onabort = () => res(null); } catch (e) { res(null); } }), ms, null);
+  }
+  /** Documents gardés d'une collection (tous, ou ceux de ids) : Map(id → { d, maj, ft }) sans les copies trop anciennes ; null si rien d'utilisable. */
+  async function load(c, ids) {
+    if (!on(c)) return null;
+    const rows = await tx("readonly", s => {
+      if (!ids) { const r = s.index("c").getAll(c); return () => r.result || []; }
+      const L = ids.map(id => s.get(c + "/" + id)); return () => L.map(r => r.result).filter(Boolean);
+    });
+    if (!rows || !rows.length) return null;
+    const m = new Map(), now = Date.now();
+    for (const r of rows) { if (r.c !== c || !(now - r.ft < TTL)) continue; try { m.set(r.id, { d: JSON.parse(r.j), maj: r.maj, ft: r.ft }); } catch (e) { } }
+    return m.size ? m : null;
+  }
+  /** Enregistre ou efface des documents : Map(id → { j, maj, ft } ou null). */
+  function write(c, m) { if (!on(c) || !m.size) return Promise.resolve(null); return tx("readwrite", s => { for (const [id, v] of m) { if (v) s.put({ k: c + "/" + id, c, id, j: v.j, maj: v.maj, ft: v.ft }); else s.delete(c + "/" + id); } return () => true; }, 30000); }
+  /** Oublie toute une collection (droits retirés, erreur de lecture). */
+  function drop(c) { return tx("readwrite", s => { const r = s.index("c").openKeyCursor(IDBKeyRange.only(c)); r.onsuccess = () => { const k = r.result; if (k) { s.delete(k.primaryKey); k.continue(); } }; return () => true; }); }
+  function del(name) { return tmo(new Promise(res => { try { const r = idb().deleteDatabase(name); r.onsuccess = () => { regSet(reg().filter(n => n !== name)); res(); }; r.onerror = r.onblocked = () => res(); } catch (e) { res(); } }), 3000); }
+  async function names() { let L = []; try { L = idb() && idb().databases ? (await idb().databases()).map(x => x.name) : []; } catch (e) { } return [...new Set([...L, ...reg()])].filter(n => n && n.startsWith(PFX)); }
+  function close() { try { conn && conn.close(); } catch (e) { } conn = null; dbp = null; }
+  const on = c => !!uid && COLS.has(c) && !!idb();
+  return {
+    TTL, on, load, big: c => COLS.has(c), write, drop,
+    /** Ouvre le cache du compte connecté et efface celui de tout autre compte sur ce poste. */
+    setUser: async u => { if (uid !== u) close(); uid = u || null; if (!idb()) return; for (const n of await names()) if (n !== PFX + uid) await del(n); },
+    /** Déconnexion : efface le cache du compte (et tout reste éventuel). */
+    wipe: async () => { const u = uid; uid = null; close(); if (!idb()) return; if (u) await del(PFX + u); for (const n of await names()) await del(n); }
+  };
+})();
+/** Indicateur discret de chargement des grosses collections (« Chargement des dossiers… 120/512 »). */
+const LOADIND = (() => {
+  const NOMS = { dossiers: "des dossiers", doscp: "des chargés d'assistance", dosnoms: "des noms d'assurés", prodpol: "des polices", bdg: "du bris de glace", sinistres: "de la sinistralité" };
+  const L = new Map(); let el = null, n = 0;
+  function paint() {
+    if (!el) { if (!document.body) return; el = document.createElement("div"); el.id = "loadInd"; el.setAttribute("role", "status"); el.setAttribute("aria-live", "polite");
+      el.style.cssText = "position:fixed;right:12px;bottom:calc(12px + env(safe-area-inset-bottom,0px));max-width:calc(100vw - 24px);z-index:45;background:var(--panel,#fff);color:var(--ink2,#555);border:1px solid var(--line,#ddd);border-radius:999px;padding:5px 12px;font-size:12px;box-shadow:0 2px 10px rgba(0,0,0,.08);pointer-events:none;font-variant-numeric:tabular-nums";
+      document.body.appendChild(el); }
+    const a = [...L.values()].filter(x => x.y > 0); el.hidden = !a.length;
+    el.textContent = a.map(x => `Chargement ${NOMS[x.c] || "des données"}… ${fmtN(x.x)}/${fmtN(x.y)}`).join(" · ");
+  }
+  const fmtN = v => typeof fmt === "function" ? fmt(v) : String(v);
+  return {
+    /** Début d'un chargement : renvoie { total(y), prog(dx), done() }. */
+    start(c) { const k = ++n, x = { c, x: 0, y: 0 }; L.set(k, x);
+      return { total: y => { x.y = y; paint(); }, prog: d => { x.x = Math.min(x.y, x.x + d); paint(); }, done: () => { L.delete(k); paint(); } }; }
+  };
+})();
 function makeDb(sb) {
-  const cache = {}, colL = {}, docL = {};
+  const cache = {}, colL = {}, docL = {}, majs = {}, colP = {}, late = {}; // majs : Map(id → { maj, ft }) des collections gardées en cache local ; colP : chargements en cours (partagés) ; late : documents changés pendant un chargement
   const snap = (id, data) => ({ id, exists: data !== undefined && data !== null, data: () => data == null ? undefined : JSON.parse(JSON.stringify(data)) });
   const fromCompte = r => r && ({ prenom: r.prenom, nom: r.nom, email: r.email, fonction: r.fonction, p: r.p, w: r.w, prod: r.prod, bloque: !!r.bloque, bloqueLe: r.bloque_le, pAvant: r.p_avant, cree: r.cree, mdpChange: r.mdp_change });
   const toCompte = d => { const o = {}; for (const [k, c] of [["prenom", "prenom"], ["nom", "nom"], ["email", "email"], ["fonction", "fonction"], ["p", "p"], ["w", "w"], ["prod", "prod"], ["pAvant", "p_avant"], ["cree", "cree"]]) if (k in d) o[c] = d[k]; return o; };
@@ -5116,14 +5195,90 @@ function makeDb(sb) {
     }
     return m;
   }
-  /** Lit plusieurs documents d'une collection en quelques requêtes groupées (paquets de 10 pour les gros documents, 4 pour prodpol, 40 sinon ; 3 requêtes à la fois). */
-  async function getMany(c, ids) {
-    const m = new Map(), L = [...new Set(ids)], parts = [], n = ["bdg", "dossiers", "bdg_listing", "doscp"].includes(c) ? 10 : c === "prodpol" ? 4 : 40;
+  const stepOf = c => ["bdg", "dossiers", "bdg_listing", "doscp"].includes(c) ? 10 : c === "prodpol" ? 4 : 40;
+  /** Lit plusieurs documents d'une collection en quelques requêtes groupées (paquets de 10 pour les gros documents, 4 pour prodpol, 40 sinon ; par requêtes à la fois) : Map(id → { data, maj }). */
+  async function fetchMany(c, ids, par = 3, onProg) {
+    const m = new Map(), L = [...new Set(ids)], parts = [], n = stepOf(c), sel = LC.big(c) ? "id,data,maj" : "id,data";
     for (let i = 0; i < L.length; i += n) parts.push(L.slice(i, i + n));
     let k = 0;
-    await Promise.all(Array.from({ length: Math.min(3, parts.length) }, async () => { while (k < parts.length) { const P = parts[k++];
-      const { data, error } = await sb.from("docs").select("id,data").eq("collection", c).in("id", P); if (error) throw sbErr(error); data.forEach(r => m.set(r.id, r.data)); } }));
+    await Promise.all(Array.from({ length: Math.min(par, parts.length) }, async () => { while (k < parts.length) { const P = parts[k++];
+      const { data, error } = await sb.from("docs").select(sel).eq("collection", c).in("id", P); if (error) throw sbErr(error); data.forEach(r => m.set(r.id, { data: r.data, maj: r.maj })); if (onProg) onProg(P.length); } }));
     return m;
+  }
+  const sameMaj = (a, b) => !!a && !!b && (a === b || (Date.parse(a) === Date.parse(b) && !isNaN(Date.parse(a))));
+  /** Liste légère (id, maj), dans l'ordre des identifiants : toute la collection, ou seulement les documents ids. */
+  async function listMaj(c, ids) {
+    const out = [];
+    if (ids) { const L = [...new Set(ids)]; for (let i = 0; i < L.length; i += 150) { const { data, error } = await sb.from("docs").select("id,maj").eq("collection", c).in("id", L.slice(i, i + 150)); if (error) throw sbErr(error); data.forEach(r => out.push([r.id, r.maj])); } return out; }
+    // pagination par clé (id > dernier lu) et non par position : une insertion ou suppression pendant la lecture ne fait sauter aucun document
+    for (let last = null; ;) { let q = sb.from("docs").select("id,maj").eq("collection", c); if (last !== null) q = q.gt("id", last); const { data, error } = await q.order("id").limit(1000); if (error) throw sbErr(error); data.forEach(r => out.push([r.id, r.maj])); if (data.length < 1000) break; last = data[data.length - 1].id; }
+    return out;
+  }
+  // copie locale persistante : écritures regroupées (texte JSON figé au moment de la mise en file, la mémoire peut ensuite changer sans risque)
+  const pq = {}; let pqT = 0;
+  function persist(c, id, data, maj, ft) {
+    if (!LC.on(c)) return; let v = null;
+    if (data !== undefined && data !== null) { try { v = { j: JSON.stringify(data), maj: maj || null, ft: ft || Date.now() }; } catch (e) { v = null; } }
+    (pq[c] ||= new Map()).set(id, v); clearTimeout(pqT); pqT = setTimeout(flushPersist, 1200);
+  }
+  function flushPersist() { pqT = 0; for (const c of Object.keys(pq)) { const m = pq[c]; delete pq[c]; LC.write(c, m).catch(() => { }); } }
+  /** Lecture groupée avec le cache local : seuls les documents dont la date de modification a changé sont téléchargés. */
+  async function getManyCached(c, ids) {
+    const L = [...new Set(ids)], known = new Map(), now = Date.now(), mj = majs[c];
+    if (cache[c] && mj) L.forEach(id => { const x = mj.get(id); if (x && x.maj && cache[c].has(id) && now - x.ft < LC.TTL) known.set(id, { data: cache[c].get(id), maj: x.maj, mem: true }); });
+    const rest = L.filter(id => !known.has(id));
+    if (rest.length) { const s = await LC.load(c, rest); if (s) s.forEach((v, id) => known.set(id, { data: v.d, maj: v.maj })); }
+    if (!known.size) { const r = await fetchMany(c, L); r.forEach((v, id) => persist(c, id, v.data, v.maj)); return new Map([...r].map(([id, v]) => [id, v.data])); }
+    const lst = await listMaj(c, L), need = new Set(lst.filter(([id, maj]) => { const k = known.get(id); return !k || !sameMaj(k.maj, maj); }).map(x => x[0]));
+    const got = need.size ? await fetchMany(c, [...need]) : new Map();
+    got.forEach((v, id) => persist(c, id, v.data, v.maj));
+    const out = new Map(), seen = new Set(lst.map(x => x[0]));
+    for (const id of L) {
+      if (got.has(id)) out.set(id, got.get(id).data);
+      else if (seen.has(id) && !need.has(id)) { const k = known.get(id); out.set(id, k.mem ? JSON.parse(JSON.stringify(k.data)) : k.data); }
+      else if (!seen.has(id) && known.has(id) && !known.get(id).mem) persist(c, id, undefined); // disparu de la base
+    }
+    return out;
+  }
+  /** Lecture groupée publique : Map(id → data). */
+  async function getMany(c, ids) {
+    if (LC.big(c)) { try { return await getManyCached(c, ids); } catch (e) { if (e && e.code === "permission-denied") LC.drop(c); throw e; } }
+    const r = await fetchMany(c, ids); return new Map([...r].map(([id, v]) => [id, v.data]));
+  }
+  /** Synchronise une collection gardée en cache : liste (id, maj), puis seuls les documents nouveaux ou modifiés ; même ordre que la lecture complète. */
+  async function syncCol(c, ind) {
+    const now = Date.now(); let known = null;
+    if (cache[c] && majs[c]) { known = new Map(); cache[c].forEach((d, id) => { const x = majs[c].get(id); if (x && x.maj && now - x.ft < LC.TTL) known.set(id, { data: d, maj: x.maj, ft: x.ft }); }); }
+    else { const s = await LC.load(c); if (s) { known = new Map(); s.forEach((v, id) => known.set(id, { data: v.d, maj: v.maj, ft: v.ft })); } }
+    const lst = await listMaj(c);
+    const need = new Set(lst.filter(([id, maj]) => { const k = known && known.get(id); return !k || !sameMaj(k.maj, maj); }).map(x => x[0]));
+    if (ind && need.size) ind.total(need.size);
+    const got = need.size ? await fetchMany(c, [...need], 4, ind && ind.prog) : new Map();
+    const m = new Map(), mj = new Map();
+    for (const [id] of lst) {
+      const g = got.get(id);
+      if (g) { m.set(id, g.data); mj.set(id, { maj: g.maj, ft: now }); persist(c, id, g.data, g.maj, now); }
+      else if (!need.has(id)) { const k = known.get(id); m.set(id, k.data); mj.set(id, { maj: k.maj, ft: k.ft }); }
+    }
+    let gone = 0; if (known) known.forEach((v, id) => { if (!m.has(id)) { gone++; persist(c, id, undefined); } });
+    let same = !!cache[c] && !got.size && !gone && cache[c].size === m.size;
+    return { m, mj, changed: !same };
+  }
+  /** Chargement d'une collection gardée en cache, partagé entre les demandes simultanées. Les anciens abonnés sont prévenus si quelque chose a changé. */
+  function loadCol(c) {
+    if (colP[c]) return colP[c];
+    const pre = (colL[c] || []).slice(); late[c] = new Set();
+    const p = colP[c] = (async () => {
+      const ind = LOADIND.start(c);
+      try {
+        let r; try { r = await syncCol(c, ind); } catch (e) { if (e && e.code === "permission-denied") LC.drop(c); throw e; }
+        cache[c] = r.m; majs[c] = r.mj;
+        if (r.changed) pre.forEach(l => { if ((colL[c] || []).includes(l)) emitTo(c, l); });
+      } finally { ind.done(); }
+    })();
+    const fin = () => { if (colP[c] === p) delete colP[c]; const L = [...(late[c] || [])]; delete late[c]; if (L.length && cache[c]) refreshMany(c, L); };
+    p.then(fin, fin);
+    return p;
   }
   // écritures de ce poste : version écrite (pour reconnaître son écho realtime) et numéro de génération par document
   const own = new Map(), gen = new Map(), rcnt = new Map(), wr0 = new Map(); // rcnt : événements distants reçus par document ; wr0 : sa valeur au début de ma dernière écriture
@@ -5140,7 +5295,7 @@ function makeDb(sb) {
     ownSet(k, row.maj); wr0.set(k, rcnt.get(k) || 0);
     const { error } = c === "historique" ? await sb.from("docs").insert(row) : await sb.from("docs").upsert(row);
     if (error) { own.delete(k); throw sbErr(error); }
-    return d;
+    return { d, maj: row.maj }; // date de CETTE écriture : deux écritures croisées du même document ne mélangent pas données et dates
   }
   async function delDoc(c, id) {
     if (c === "comptes") { const { error } = await sb.from("comptes").delete().eq("id", id); if (error) throw sbErr(error); return; }
@@ -5154,26 +5309,28 @@ function makeDb(sb) {
     }
   }
   const emitCol = c => { const m = cache[c]; if (!m) return; const docs = [...m.entries()].map(([id, d]) => snap(id, d)); (colL[c] || []).forEach(l => l.fn({ docs })); };
+  const emitTo = (c, l) => { const m = cache[c]; if (!m) return; l.fn({ docs: [...m.entries()].map(([id, d]) => snap(id, d)) }); };
   // une rafale de mises à jour d'une même collection ne déclenche qu'une notification (et donc un seul recalcul/rendu)
   const emitT = {}; const emitColSoon = c => { clearTimeout(emitT[c]); emitT[c] = setTimeout(() => emitCol(c), 30); };
   const listened = (c, id) => !!cache[c] || !!(docL[c + "/" + id] || []).length;
   /** Après une écriture de ce poste : met à jour le cache local avec le document écrit, sans le retélécharger. */
-  function applyLocal(c, id, data) {
+  function applyLocal(c, id, data, wm) {
     const k = c + "/" + id;
     bump(k); // toute relecture commencée avant cette écriture sera ignorée
     try { if (typeof onLocalDoc === "function") onLocalDoc(c, id); } catch (e) { }
+    if (late[c]) late[c].add(id); // collection en cours de chargement : ce document sera relu à la fin
     if (!listened(c, id)) return;
     // un autre poste a écrit ce document pendant mon écriture : l'ordre réel est inconnu, on relit la base au lieu d'appliquer ma copie
     if ((rcnt.get(k) || 0) !== (wr0.get(k) || 0)) { refreshOne(c, id); return; }
     const v = data === undefined || data === null ? undefined : JSON.parse(JSON.stringify(data));
-    if (cache[c]) { if (v === undefined) cache[c].delete(id); else cache[c].set(id, v); emitColSoon(c); }
+    if (cache[c]) { if (v === undefined) cache[c].delete(id); else cache[c].set(id, v); emitColSoon(c); if (majs[c]) { if (v === undefined) { majs[c].delete(id); persist(c, id, undefined); } else if (wm) { majs[c].set(id, { maj: wm, ft: Date.now() }); persist(c, id, v, wm); } else { majs[c].delete(id); persist(c, id, undefined); } } }
     const L = docL[c + "/" + id] || []; if (L.length) setTimeout(() => L.forEach(l => { l.last = v; l.fn(snap(id, v)); }), 0);
   }
   async function refreshMany(c, ids) {
     const g0 = new Map(ids.map(id => [id, genOf(c + "/" + id)]));
-    let m; try { m = await getMany(c, ids); } catch (e) { ids.forEach(id => refreshOne(c, id)); return; } // repli : document par document
+    let m; try { m = await fetchMany(c, ids); } catch (e) { ids.forEach(id => refreshOne(c, id)); return; } // repli : document par document
     let n = 0;
-    ids.forEach(id => { if (genOf(c + "/" + id) !== g0.get(id)) return; n++; const v = m.get(id); if (cache[c]) { if (v === undefined) cache[c].delete(id); else cache[c].set(id, v); } (docL[c + "/" + id] || []).forEach(l => { l.last = v; l.fn(snap(id, v)); }); });
+    ids.forEach(id => { if (genOf(c + "/" + id) !== g0.get(id)) return; n++; const r = m.get(id), v = r ? r.data : undefined; if (cache[c]) { if (v === undefined) cache[c].delete(id); else cache[c].set(id, v); if (majs[c]) { if (v === undefined) majs[c].delete(id); else majs[c].set(id, { maj: r.maj, ft: Date.now() }); persist(c, id, v, r && r.maj); } } (docL[c + "/" + id] || []).forEach(l => { l.last = v; l.fn(snap(id, v)); }); });
     if (cache[c] && n) emitColSoon(c);
   }
   const emitDoc = (c, id) => (docL[c + "/" + id] || []).forEach(l => l.fn(snap(id, cache[c] ? cache[c].get(id) : l.last)));
@@ -5183,7 +5340,7 @@ function makeDb(sb) {
     try {
       const s = await getDoc(c, id);
       if (genOf(c + "/" + id) !== g0) return; // une écriture locale plus récente a déjà mis le cache à jour
-      if (cache[c]) { if (s.exists) cache[c].set(id, s.data()); else cache[c].delete(id); emitColSoon(c); }
+      if (cache[c]) { if (s.exists) cache[c].set(id, s.data()); else cache[c].delete(id); emitColSoon(c); if (majs[c]) majs[c].delete(id); }
       (docL[c + "/" + id] || []).forEach(l => { l.last = s.exists ? s.data() : undefined; l.fn(s); });
     } catch (e) { }
   }
@@ -5194,6 +5351,7 @@ function makeDb(sb) {
     clearTimeout(pt); pt = setTimeout(() => { const p = [...pending.entries()]; pending.clear(); p.forEach(([c, ids]) => {
       if (c === "comptes") { if (ids.size > 20 && cache[c]) refreshAll(c); else ids.forEach(id => refreshOne(c, id)); return; }
       // seuls les documents changés et écoutés sont relus, en requêtes groupées (auparavant : toute la collection au-delà de 20 changements)
+      if (late[c]) ids.forEach(id => late[c].add(id)); // chargement en cours : relus à la fin
       const L = [...ids].filter(id => listened(c, id)); if (L.length) refreshMany(c, L); }); }, 400);
   }
   function onDocEvent(pl) {
@@ -5209,13 +5367,13 @@ function makeDb(sb) {
   sb.channel("donnees").on("postgres_changes", { event: "*", schema: "public", table: "docs" }, onDocEvent)
     .on("postgres_changes", { event: "*", schema: "public", table: "comptes" }, pl => onChange("comptes", (pl.new && pl.new.id) || (pl.old && pl.old.id)))
     .subscribe(st => { // après une coupure du realtime, les shards gardés en mémoire ne sont plus garantis à jour
-      if (st === "SUBSCRIBED") { if (down) { down = false; try { if (typeof onResync === "function") onResync(); } catch (e) { } } }
+      if (st === "SUBSCRIBED") { if (down) { down = false; try { if (typeof onResync === "function") onResync(); } catch (e) { } Object.keys(cache).filter(c => LC.big(c) && majs[c] && (colL[c] || []).length).forEach(c => loadCol(c).catch(() => { })); } }
       else if (st === "CHANNEL_ERROR" || st === "TIMED_OUT" || st === "CLOSED") down = true; });
   function ref(c, id) {
     return {
       _c: c, _id: id,
       get: () => getDoc(c, id),
-      set: async (d, o) => { const fin = await setDoc(c, id, d, o && o.merge); if (fin === undefined) refreshOne(c, id); else applyLocal(c, id, fin); },
+      set: async (d, o) => { const fin = await setDoc(c, id, d, o && o.merge); if (fin === undefined) refreshOne(c, id); else applyLocal(c, id, fin.d, fin.maj); },
       delete: async () => { await delDoc(c, id); if (c === "comptes") refreshOne(c, id); else applyLocal(c, id, undefined); },
       onSnapshot: (fn, err) => { const k = c + "/" + id, l = { fn, last: undefined }; (docL[k] ||= []).push(l); getDoc(c, id).then(s => { l.last = s.exists ? s.data() : undefined; fn(s); }, e => err && err(e)); return () => { docL[k] = docL[k].filter(x => x !== l); }; }
     };
@@ -5225,7 +5383,11 @@ function makeDb(sb) {
     doc: p => { const i = p.indexOf("/"); return ref(p.slice(0, i), p.slice(i + 1)); },
     collection: c => ({
       doc: id => ref(c, id),
-      onSnapshot: (fn, err) => { const l = { fn }; (colL[c] ||= []).push(l); getCol(c).then(m => { cache[c] = m; emitCol(c); }, e => err && err(e)); return () => { colL[c] = colL[c].filter(x => x !== l); }; }
+      onSnapshot: (fn, err) => {
+        const l = { fn }, un = () => { colL[c] = (colL[c] || []).filter(x => x !== l); };
+        // grosses collections : cache local + liste légère, chargements simultanés partagés, aucun retéléchargement complet si une copie à jour existe
+        if (LC.big(c)) { const p = loadCol(c); (colL[c] ||= []).push(l); p.then(() => { if ((colL[c] || []).includes(l)) emitTo(c, l); }, e => err && err(e)); return un; }
+        (colL[c] ||= []).push(l); getCol(c).then(m => { cache[c] = m; emitCol(c); }, e => err && err(e)); return un; }
     }),
     batch: () => { const ops = []; return { set: (r, d) => ops.push({ collection: r._c, id: r._id, data: d, maj: new Date().toISOString() }), commit: async () => { const { error } = await sb.from("docs").upsert(ops); if (error) throw sbErr(error); } }; }
   };
@@ -5270,15 +5432,16 @@ async function connect() {
   downloads = { save: async ({ filename, data }) => { const blob = data instanceof Blob ? data : new Blob([data]); const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = filename; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000); } };
   $("#lGo").onclick = doLogin; $("#lPw").onkeydown = e => { if (e.key === "Enter") doLogin(); };
   $("#lBoss").onclick = e => { e.preventDefault(); createBossAccount(); }; $("#lForgot").onclick = e => { e.preventDefault(); forgotPw(); };
-  $("#btnLogout").onclick = () => SB.auth.signOut().then(() => location.reload());
+  $("#btnLogout").onclick = () => LC.wipe().catch(() => { }).then(() => SB.auth.signOut()).then(() => location.reload());
   $("#btnMyPw").onclick = () => { $("#pwErr").textContent = ""; $("#pw1").value = ""; $("#pw2").value = ""; $("#dlgPw").showModal(); };
   $("#pwSave").onclick = changeMyPw;
   let started = false, curUid = null;
   const onSession = session => {
     const u = session && session.user;
-    if (!u) { if (started) location.reload(); else showLogin(); return; }
+    if (!u) { LC.wipe().catch(() => { }).then(() => { if (started) location.reload(); else showLogin(); }); return; }
     if (curUid === u.id) return; if (curUid && curUid !== u.id) { location.reload(); return; }
     curUid = u.id; hideLogin();
+    LC.setUser(u.id).catch(() => { }); // cache local de ce compte uniquement (celui d'un autre compte est effacé)
     db = (() => { const r = makeDb(SB); try { const w = wrapDb(r); w.doc("config/regles"); return w; } catch (e) { return r; } })(); state.live = true; banner("");
     IS_OWNER = isBoss(u.email); MYID = u.id;
     const fail = e => banner(e?.code === "permission-denied" ? "Accès refusé à une partie des données." : "Connexion à la base interrompue. Rechargez la page.");
@@ -5292,7 +5455,7 @@ async function connect() {
       else setRole(next);
     }, () => { if (!started) { started = true; setRole(IS_OWNER ? "admin" : "none"); if (IS_OWNER) { startData(fail); watchComptes(); } } });
   };
-  SB.auth.onAuthStateChange((ev, session) => { if (ev === "SIGNED_OUT") { if (started) location.reload(); else showLogin(); return; } if (session) onSession(session); });
+  SB.auth.onAuthStateChange((ev, session) => { if (ev === "SIGNED_OUT") { LC.wipe().catch(() => { }).then(() => { if (started) location.reload(); else showLogin(); }); return; } if (session) onSession(session); });
   const { data } = await SB.auth.getSession(); onSession(data.session);
 }
 function watchComptes() {
