@@ -6304,9 +6304,9 @@ init();
   const cpSrc = () => (db ? state.dosCp : (state.doscp || {}));
 
   /** Comptages de la période et des filtres choisis. */
-  function calc(D, CP) {
+  function calc(D, CP, rg) {
     // mois de rangement élargi d'un mois de part et d'autre : un dossier créé le dernier jour du mois après midi est rangé le mois suivant (parseYM), sa date précise décide
-    const [f, t] = range(), fm = addMonths(f, -1).slice(0, 6), tm = addMonths(t, 1).slice(0, 6);
+    const [f, t] = rg || range(), fm = addMonths(f, -1).slice(0, 6), tm = addMonths(t, 1).slice(0, 6);
     const blank = lab => ({ lab, n: 0, clo: 0, ref: 0, rem: 0, enc: 0, ann: 0, clp: 0 });
     const ch = new Map(), cies = new Map(), prs = new Map(), tot = blank("Total");
     const cpMois = new Set(Object.keys(CP || {}).map(k => k.slice(0, 7)));
@@ -6458,7 +6458,7 @@ init();
         <select id="actCie" aria-label="Compagnie"><option value="all">Toutes compagnies</option>${R.ciesDispo.map(c => `<option value="${esc(c)}"${A.cie === c ? " selected" : ""}>${esc(c)}</option>`).join("")}</select>
         ${seg("actA", [["all", "Toutes activités"], ["leger", "Léger"], ["lourd", "Lourd"]], A.a)}
         ${chSel(R)}
-        <span class="spacer"></span><button class="btn dl-only" id="actX">Exporter en Excel</button>
+        <span class="spacer"></span><button class="btn" id="actX" title="Classeur Excel mis en forme : tableau de bord, synthèse, détail par chargé, par compagnie et par prestataire, avec les filtres en cours"${T.n ? "" : " disabled"}>📊 Exporter en Excel</button><button class="btn pri" id="actPdf" title="Rapport de présentation A4 paysage, à imprimer ou enregistrer en PDF, avec les filtres en cours"${T.n ? "" : " disabled"}>📄 Rapport PDF</button>
       </div>
       ${A.sel.size ? `<div class="act-warn" style="background:rgba(31,157,107,.10);border-color:rgba(31,157,107,.45)">🔒 Vue limitée à ${A.sel.size === 1 ? "un chargé" : A.sel.size + " chargés"} : <b>${[...A.sel].map(esc).join(", ")}</b>. Les chiffres des autres chargés sont masqués, et tous les totaux ne portent que sur ces dossiers. <button class="btn sm" id="actSelX">Revenir à tous les chargés</button></div>` : ""}
       ${warn.map(w => `<div class="act-warn">${w}</div>`).join("")}
@@ -6486,7 +6486,8 @@ init();
     const sc = body.querySelector("#actCie"); if (sc) sc.onchange = () => { A.cie = sc.value; render(); };
     body.querySelectorAll("#actA button").forEach(b => b.onclick = () => { A.a = b.dataset.v; render(); });
     bindSel(body);
-    const bx = body.querySelector("#actX"); if (bx) { bx.hidden = !downloads; bx.onclick = () => exporter(R); }
+    const bx = body.querySelector("#actX"); if (bx) bx.onclick = () => exporterXlsx(R, bx);
+    const bp = body.querySelector("#actPdf"); if (bp) bp.onclick = () => ouvrirRapport(R, bp);
     if (T.n) bindPr(body, R);
   }
 
@@ -6518,6 +6519,636 @@ init();
     if (tous) tous.onclick = e => { e.preventDefault(); A.sel = new Set(); A.selOpen = false; render(); };
     const x = body.querySelector("#actSelX"); if (x) x.onclick = () => { A.sel = new Set(); render(); };
   }
+
+  /* ================= sorties : classeur Excel mis en forme et rapport PDF =================
+     Les deux sorties reprennent exactement les chiffres de l'écran (même calcul, mêmes filtres :
+     période, compagnie, léger/lourd, sélection de chargés). Avec une sélection, seuls ses chiffres sortent. */
+  const CDN = "https://cdnjs.cloudflare.com/ajax/libs/";
+  const LIBS = {};
+  /** Charge une bibliothèque à la demande (une seule fois). */
+  function loadJs(src, ok) {
+    if (ok()) return Promise.resolve();
+    if (!LIBS[src]) LIBS[src] = new Promise((res, rej) => {
+      const s = document.createElement("script"); s.src = src;
+      const fin = () => { delete LIBS[src]; };
+      s.onload = () => { fin(); ok() ? res() : rej(new Error("Bibliothèque incomplète")); };
+      s.onerror = () => { fin(); s.remove(); rej(new Error("Bibliothèque indisponible (connexion Internet ?)")); };
+      document.head.appendChild(s);
+    });
+    return LIBS[src];
+  }
+  const K = { v: "#2E1A47", v2: "#6B1F86", o: "#F39200", ink: "#1F1430", mut: "#5E536E", line: "#DCD3E6", soft: "#F5F1F9", ok: "#1E8E5A", bad: "#C8372D" };
+  const SORD = ["clo", "rem", "enc", "ref", "ann"];
+  const SCOL = { clo: "#1E8E5A", rem: "#7B4FA6", enc: "#F39200", ref: "#C8372D", ann: "#A8A3B3" };
+  const SLAB = { clo: "Clôturés", rem: "Remboursés", enc: "En cours", ref: "Refusés", ann: "Annulés / autres" };
+  const FONT = "Segoe UI, Arial, Helvetica, sans-serif";
+  const MOIS_C = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+  const ratio = (a, b) => (b ? a / b : 0);
+  const pl = (n, s, p) => (n > 1 ? p || s + "s" : s);
+  const liste = a => (a.length < 2 ? a[0] || "" : a.slice(0, -1).join(", ") + " et " + a[a.length - 1]);
+  const p1 = x => (x * 100).toLocaleString("fr-FR", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + " %";
+  const pts = d => `${d > 0.0005 ? "+" : d < -0.0005 ? "−" : ""}${Math.abs(d * 100).toLocaleString("fr-FR", { maximumFractionDigits: 1 })} pt`;
+  const evo = (a, b) => (b ? (a - b) / b : null);
+  const sens = e => (e == null ? 0 : e > 0.0005 ? 1 : e < -0.0005 ? -1 : 0);
+  const evoTxt = e => (e == null ? "—" : sens(e) > 0 ? `↑ +${p1(e)}` : sens(e) < 0 ? `↓ −${p1(-e)}` : "= stable");
+  const ptsTxt = d => (d == null ? "—" : sens(d) > 0 ? `↑ ${pts(d)}` : sens(d) < 0 ? `↓ ${pts(d)}` : "= stable");
+
+  /** Nom de l'utilisateur connecté (auteur des fichiers). */
+  function auteur() {
+    const n = String((typeof MYNAME !== "undefined" && MYNAME) || "").trim();
+    return n || (state.role === "admin" ? "FELLAHI Riad" : "Allo Assistance");
+  }
+  /** Période précédente de même durée (le mois précédent en vue Mois). */
+  function prevRange([f, t]) {
+    if (A.mode === "m") { const p = addMonths(f, -1); return [p, lastDay(p)]; }
+    const n = Math.round((toD(t) - toD(f)) / 864e5) + 1, pt = addDays(f, -1);
+    return [addDays(pt, -(n - 1)), pt];
+  }
+  /** Libellés, titres et noms de fichiers des sorties. */
+  function infos(R) {
+    const per = periodeTxt([R.f, R.t]), mois = A.mode === "m";
+    const titre = mois ? `Revue mensuelle de l'activité – ${per}` : `Analyse chargés d'assistance – ${per}`;
+    const slug = (A.mode === "m" ? per : A.mode === "d" ? isoOf(R.f) : `${A.mode === "w" ? "semaine_" : ""}${isoOf(R.f)}_au_${isoOf(R.t)}`)
+      .normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^\w-]+/g, "_");
+    return {
+      per, mois, titre, h1: mois ? "Revue mensuelle de l'activité" : "Analyse de l'activité des chargés d'assistance",
+      xlsx: `Analyse_charges_assistance_${slug}.xlsx`, pdf: titre.replace(/[\\/:*?"<>|]/g, "-") + ".pdf",
+      cie: A.cie === "all" ? "Toutes les compagnies" : A.cie, act: A.a === "all" ? "Léger et lourd" : (ACTS[A.a] || A.a),
+      ch: A.sel.size ? [...A.sel].join(", ") : "Tous les chargés", sel: [...A.sel], who: auteur(),
+      edit: new Date().toLocaleString("fr-FR", { timeZone: "Africa/Algiers", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit" }),
+      prevCol: mois ? "Mois précédent" : "Période précédente",
+    };
+  }
+  /** Rangs (1 = plus gros volume ; ex aequo au même rang), hors « Chargé non renseigné ». */
+  function rangs(L) {
+    const m = new Map(); let pv = null, r = 0;
+    L.filter(o => o.lab !== NC && o.n > 0).forEach((o, i) => { if (o.n !== pv) { r = i + 1; pv = o.n; } m.set(o.lab, r); });
+    return m;
+  }
+  /** Indicateurs dérivés de l'écran (R) et de la période précédente (P). */
+  function stats(R, P) {
+    const T = R.tot, rk = rangs(R.chL), prk = P ? rangs(P.chL) : new Map(), pby = new Map(P ? P.chL.map(o => [o.lab, o]) : []);
+    const rowsC = R.chL.map(o => {
+      const p = pby.get(o.lab);
+      return Object.assign({}, o, { tR: ratio(o.ref, o.n), tC: ratio(o.clo, o.n), part: ratio(o.n, T.n), rang: rk.get(o.lab) || null, pn: p ? p.n : 0, prang: prk.get(o.lab) || null, ev: p && p.n ? (o.n - p.n) / p.n : null });
+    });
+    const named = rowsC.filter(o => o.lab !== NC && o.n > 0), k = named.length;
+    const moyR = ratio(T.ref, T.n), moyC = ratio(T.clo, T.n), avg = k ? named.reduce((s, o) => s + o.n, 0) / k : 0;
+    const minN = Math.max(5, Math.round(avg * 0.3)), fiable = named.filter(o => o.n >= minN);
+    const sR = Math.max(0.05, moyR * 0.5);
+    const haut = fiable.filter(o => o.tR - moyR >= sR && o.ref >= 3).sort((a, b) => b.tR - a.tR);
+    const bas = fiable.filter(o => moyR - o.tR >= Math.max(0.02, moyR * 0.4)).sort((a, b) => a.tR - b.tR);
+    const cloFaible = fiable.filter(o => moyC - o.tC >= Math.max(0.1, moyC * 0.15)).sort((a, b) => a.tC - b.tC);
+    const best = fiable.length >= 2 ? fiable.slice().sort((a, b) => a.tR - b.tR || b.n - a.n)[0] : null;
+    const bestClo = fiable.length >= 2 ? fiable.slice().sort((a, b) => b.tC - a.tC || b.n - a.n)[0] : null;
+    const PT = P && P.tot.n ? P.tot : null;
+    return { T, PT, rows: rowsC, named, k, moyR, moyC, avg, minN, fiable, haut, bas, cloFaible, best, bestClo };
+  }
+  /** Tout ce qu'il faut aux deux sorties : écran, période précédente, 6 derniers mois. */
+  function contexte(R) {
+    const D = rows(), CP = cpSrc(), pr = prevRange([R.f, R.t]);
+    const P = D && CP ? calc(D, CP, pr) : null;
+    const end = R.t.slice(0, 6) + "01", today = todayDZ(), H = [];
+    if (D && CP) for (let i = 5; i >= 0; i--) {
+      const m = addMonths(end, -i), r = calc(D, CP, [m, lastDay(m)]);
+      H.push({ m, lab: `${MOIS_C[+m.slice(4, 6) - 1]} ${m.slice(2, 4)}`, n: r.tot.n, ref: r.tot.ref, clo: r.tot.clo, tR: ratio(r.tot.ref, r.tot.n), partiel: lastDay(m) > today });
+    }
+    while (H.length > 1 && !H[0].n) H.shift();
+    const S = stats(R, P);
+    return { R, P, pLab: periodeTxt(pr), H, S, I: infos(R) };
+  }
+
+  /* ---------- lecture des chiffres, rédigée en clair ---------- */
+  function intro(R) {
+    const per = periodeTxt([R.f, R.t]);
+    if (A.mode === "m") return `En ${per}`;
+    if (A.mode === "d") return `Le ${per}`;
+    if (A.mode === "w") return `Sur la ${per}`;
+    return per.charAt(0).toUpperCase() + per.slice(1);
+  }
+  /** Commentaire d'analyse : une liste de paragraphes courts, tirés des chiffres. */
+  function lecture(X) {
+    const { R, P, S, pLab } = X, T = R.tot, out = [];
+    if (!T.n) return [`Aucun dossier créé ${periodeTxt([R.f, R.t])} avec ces filtres.`];
+    const nm = S.named;
+    if (A.sel.size) out.push(`Ce document ne porte que sur ${A.sel.size === 1 ? "le chargé" : "les chargés"} ${liste([...A.sel])}. Les chiffres des autres chargés n'y figurent pas, et les moyennes sont calculées sur ${A.sel.size === 1 ? "ses seuls dossiers" : "leurs seuls dossiers"}.`);
+    out.push(`${intro(R)}, ${fmt(T.n)} ${pl(T.n, "dossier")} ${T.n > 1 ? "ont été créés" : "a été créé"}${nm.length > 1 ? ` par ${fmt(nm.length)} chargés` : ""}. ${fmt(T.clo)} ${T.clo > 1 ? "sont clôturés" : "est clôturé"} (${p1(S.moyC)}), ${fmt(T.ref)} ${T.ref > 1 ? "refusés" : "refusé"} (${p1(S.moyR)}) et ${fmt(T.rem)} ${T.rem > 1 ? "remboursés" : "remboursé"}${T.enc ? ` ; ${fmt(T.enc)} ${T.enc > 1 ? "sont encore en cours" : "est encore en cours"}` : ""}.`);
+    if (nm.length >= 2) {
+      const a = nm[0], t3 = nm.slice(0, 3).reduce((s, o) => s + o.n, 0);
+      out.push(`${a.lab} porte le plus gros volume avec ${fmt(a.n)} dossiers, soit ${p1(a.part)} du total${nm.length > 3 ? ` ; avec ${nm[1].lab} et ${nm[2].lab}, les trois premiers en traitent ${p1(ratio(t3, T.n))}` : ""}. Un chargé crée en moyenne ${fmt(Math.round(S.avg))} dossiers sur la période.`);
+    }
+    if (S.fiable.length >= 2 && T.ref) {
+      const ex = o => `${o.lab} (${p1(o.tR)}, ${fmt(o.ref)} sur ${fmt(o.n)})`;
+      let t = `Le taux de refus moyen est de ${p1(S.moyR)}.`;
+      if (S.haut.length) t += ` Nettement au-dessus : ${liste(S.haut.slice(0, 4).map(ex))}.`;
+      if (S.bas.length) t += ` Les plus bas : ${liste(S.bas.slice(0, 3).map(o => `${o.lab} (${p1(o.tR)})`))}.`;
+      if (!S.haut.length && !S.bas.length) { const v = S.fiable.map(o => o.tR); t += ` Les chargés restent proches de cette moyenne, entre ${p1(Math.min(...v))} et ${p1(Math.max(...v))}.`; }
+      out.push(t);
+    }
+    if (S.fiable.length >= 2) {
+      const acc = new Map();
+      S.haut.forEach(o => acc.set(o.lab, ["refus élevé"]));
+      S.cloFaible.forEach(o => { const w = `clôture à ${p1(o.tC)} contre ${p1(S.moyC)} en moyenne`; acc.has(o.lab) ? acc.get(o.lab).push(w) : acc.set(o.lab, [w]); });
+      out.push(acc.size ? `À accompagner en priorité : ${liste([...acc].slice(0, 5).map(([n, w]) => `${n} (${w.join(", ")})`))}.${S.cloFaible.length && T.enc ? " Un taux de clôture bas peut aussi venir de dossiers encore en cours : à vérifier avant d'en parler." : ""}`
+        : "Aucun chargé ne s'écarte nettement de la moyenne : pas d'accompagnement particulier à prévoir sur ces chiffres.");
+      if (S.best) out.push(`Point fort : ${S.best.lab} a le taux de refus le plus faible (${p1(S.best.tR)} sur ${fmt(S.best.n)} dossiers)${S.bestClo && S.bestClo.lab !== S.best.lab ? ` et ${S.bestClo.lab} le meilleur taux de clôture (${p1(S.bestClo.tC)})` : ""}.`);
+    }
+    const petits = nm.filter(o => o.n < S.minN);
+    if (petits.length && nm.length > 1) out.push(`${fmt(petits.length)} ${pl(petits.length, "chargé")} ${petits.length > 1 ? "ont" : "a"} créé moins de ${S.minN} dossiers (${liste(petits.slice(0, 5).map(o => o.lab))}${petits.length > 5 ? "…" : ""}) : leurs taux sont à lire avec prudence.`);
+    if (!A.sel.size) {
+      if (R.nNC) out.push(`${fmt(R.nNC)} ${pl(R.nNC, "dossier")} (${p1(ratio(R.nNC, T.n))}) n'${R.nNC > 1 ? "ont" : "a"} pas de chargé renseigné${R.sansCp.length ? ` : le fichier sinistres de ${liste(R.sansCp.map(moisTxt))} n'a pas encore été réimporté avec la colonne « Créé par »` : ""}. Ils sont comptés à part, sans être attribués à personne.`);
+      else out.push("Tous les dossiers de la période ont un chargé renseigné.");
+    }
+    if (A.cie === "all" && R.cieL.length >= 2) {
+      const c = R.cieL.slice().sort((a, b) => b.n - a.n)[0], cr = R.cieL.filter(o => o.n >= 10).sort((a, b) => ratio(b.ref, b.n) - ratio(a.ref, a.n))[0];
+      out.push(`${c.lab} représente la plus grosse part du volume (${p1(ratio(c.n, T.n))})${cr && cr.ref ? (cr === c ? ` et a aussi le taux de refus le plus élevé (${p1(ratio(cr.ref, cr.n))}).` : `. Le taux de refus le plus élevé concerne ${cr.lab} (${p1(ratio(cr.ref, cr.n))}).`) : "."}`);
+    }
+    if (P && P.tot.n) {
+      const e = evo(T.n, P.tot.n), pR = ratio(P.tot.ref, P.tot.n), pC = ratio(P.tot.clo, P.tot.n);
+      let t = `Par rapport à ${pLab} (${fmt(P.tot.n)} ${pl(P.tot.n, "dossier")}), le volume ${e > 0.02 ? `progresse de ${p1(e)}` : e < -0.02 ? `recule de ${p1(-e)}` : "est stable"}. Le taux de refus passe de ${p1(pR)} à ${p1(S.moyR)} (${pts(S.moyR - pR)}) et le taux de clôture de ${p1(pC)} à ${p1(S.moyC)} (${pts(S.moyC - pC)}).`;
+      const dv = S.named.filter(o => o.pn).map(o => ({ lab: o.lab, d: o.n - o.pn })), up = dv.slice().sort((a, b) => b.d - a.d)[0], dn = dv.slice().sort((a, b) => a.d - b.d)[0];
+      const seuil = Math.max(5, Math.round(S.avg * 0.15)), parts = [];
+      if (up && up.d >= seuil) parts.push(`plus forte hausse pour ${up.lab} (+${fmt(up.d)} dossiers)`);
+      if (dn && -dn.d >= seuil) parts.push(`plus forte baisse pour ${dn.lab} (−${fmt(-dn.d)})`);
+      if (parts.length && S.named.length > 1) t += ` Côté chargés : ${parts.join(", ")}.`;
+      out.push(t);
+    } else if (P) out.push(`Pas de comparaison possible avec ${pLab} : aucun dossier n'y est enregistré avec ces filtres.`);
+    return out.map(t => t.replace(/\.\.(?=\s|$)/g, "."));
+  }
+
+  /* ---------- graphiques (SVG construits avec d3, réutilisés dans le PDF et, en images, dans Excel) ---------- */
+  const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+  function svgBase(W, H) {
+    return d3.create("svg").attr("viewBox", `0 0 ${W} ${H}`).attr("width", W).attr("height", H).attr("font-family", FONT).attr("style", "max-width:100%;height:auto;display:block");
+  }
+  function legende(svg, y, keys) {
+    let x = 0;
+    keys.forEach(k => { const g = svg.append("g").attr("transform", `translate(${x},${y})`); g.append("rect").attr("width", 10).attr("height", 10).attr("rx", 2).attr("fill", SCOL[k]); g.append("text").attr("x", 14).attr("y", 9).attr("font-size", 11).attr("fill", K.ink).text(SLAB[k]); x += 22 + SLAB[k].length * 6.3; });
+  }
+  /** Barres horizontales empilées par statut (chargés ou compagnies). */
+  function chStack(items, o = {}) {
+    const W = o.w || 640, lw = o.lw || 150, rw = 54, bh = o.bh || 16, gap = 7, top = 24;
+    const H = top + items.length * (bh + gap) + 2, max = d3.max(items, d => d.n) || 1;
+    const x = d3.scaleLinear().domain([0, max]).range([0, W - lw - rw]), svg = svgBase(W, H);
+    legende(svg, 0, SORD);
+    x.ticks(4).forEach(t => svg.append("line").attr("x1", lw + x(t)).attr("x2", lw + x(t)).attr("y1", top - 4).attr("y2", H).attr("stroke", "#ECE6F2"));
+    items.forEach((d, i) => {
+      const y = top + i * (bh + gap), g = svg.append("g").attr("transform", `translate(0,${y})`);
+      g.append("text").attr("x", lw - 8).attr("y", bh / 2 + 4).attr("text-anchor", "end").attr("font-size", 11.5).attr("fill", d.lab === NC ? K.mut : K.ink).attr("font-style", d.lab === NC ? "italic" : null).text(cut(d.lab, 24));
+      let x0 = 0;
+      SORD.forEach(k => { const v = d[k] || 0; if (!v) return; const w = x(v); g.append("rect").attr("x", lw + x0).attr("y", 0).attr("width", Math.max(0.8, w - (w > 3 ? 1.5 : 0))).attr("height", bh).attr("fill", SCOL[k]); x0 += w; });
+      g.append("text").attr("x", lw + x(d.n) + 6).attr("y", bh / 2 + 4).attr("font-size", 11.5).attr("font-weight", 700).attr("fill", K.ink).text(fmt(d.n));
+    });
+    return { svg: svg.node().outerHTML, w: W, h: H };
+  }
+  /** Taux de refus par chargé, avec la moyenne en ligne de référence. */
+  function chRefus(S, o = {}) {
+    const items = S.named.slice().sort((a, b) => b.tR - a.tR || b.n - a.n).slice(0, o.max || 30);
+    const W = o.w || 560, lw = 150, rw = 60, bh = o.bh || 14, gap = 7, top = 34, H = top + items.length * (bh + gap) + 4;
+    const hi = new Set(S.haut.map(x => x.lab)), mx = Math.max(S.moyR, d3.max(items, d => d.tR) || 0) * 1.08 || 0.1;
+    const x = d3.scaleLinear().domain([0, mx]).range([0, W - lw - rw]), svg = svgBase(W, H);
+    svg.append("rect").attr("x", 0).attr("y", 1).attr("width", 10).attr("height", 10).attr("rx", 2).attr("fill", K.bad);
+    svg.append("text").attr("x", 14).attr("y", 10).attr("font-size", 11).attr("fill", K.ink).text("nettement au-dessus de la moyenne");
+    svg.append("rect").attr("x", 222).attr("y", 1).attr("width", 10).attr("height", 10).attr("rx", 2).attr("fill", K.v2);
+    svg.append("text").attr("x", 236).attr("y", 10).attr("font-size", 11).attr("fill", K.ink).text(`autres · * moins de ${S.minN} dossiers`);
+    items.forEach((d, i) => {
+      const y = top + i * (bh + gap), g = svg.append("g").attr("transform", `translate(0,${y})`), faible = d.n < S.minN;
+      g.append("text").attr("x", lw - 8).attr("y", bh / 2 + 4).attr("text-anchor", "end").attr("font-size", 11.5).attr("fill", K.ink).text(cut(d.lab, 24));
+      g.append("rect").attr("x", lw).attr("y", 0).attr("width", Math.max(0.8, x(d.tR))).attr("height", bh).attr("fill", hi.has(d.lab) ? K.bad : K.v2).attr("opacity", faible ? 0.4 : 1);
+      g.append("text").attr("x", lw + x(d.tR) + 6).attr("y", bh / 2 + 4).attr("font-size", 11.5).attr("font-weight", 700).attr("fill", K.ink).text(p1(d.tR) + (faible ? " *" : ""));
+    });
+    const xm = lw + x(S.moyR);
+    svg.append("line").attr("x1", xm).attr("x2", xm).attr("y1", top - 10).attr("y2", H).attr("stroke", K.ink).attr("stroke-width", 1.6).attr("stroke-dasharray", "5 3");
+    svg.append("text").attr("x", Math.min(xm + 4, W - 110)).attr("y", top - 4).attr("font-size", 11).attr("font-weight", 700).attr("fill", K.ink).text(`moyenne ${p1(S.moyR)}`);
+    return { svg: svg.node().outerHTML, w: W, h: H };
+  }
+  /** Évolution sur 6 mois : volume (barres) puis taux de refus (courbe), deux panneaux sur les mêmes mois. */
+  function chEvol(H6, o = {}) {
+    const W = o.w || 560, Ht = 270, l = 12, r = 12, n = Math.max(1, H6.length), cw = (W - l - r) / n;
+    const svg = svgBase(W, Ht), cx = i => l + cw * i + cw / 2;
+    const yV = d3.scaleLinear().domain([0, (d3.max(H6, d => d.n) || 1) * 1.15]).range([128, 30]);
+    const mxR = (d3.max(H6, d => d.tR) || 0.05) * 1.3, yR = d3.scaleLinear().domain([0, mxR]).range([238, 182]);
+    svg.append("text").attr("x", 0).attr("y", 12).attr("font-size", 12).attr("font-weight", 700).attr("fill", K.v).text(o.qui ? `Dossiers créés (${o.qui})` : "Dossiers créés par l'équipe");
+    svg.append("line").attr("x1", l).attr("x2", W - r).attr("y1", 128).attr("y2", 128).attr("stroke", K.line);
+    H6.forEach((d, i) => {
+      const last = i === H6.length - 1, bw = Math.min(46, cw * 0.56);
+      svg.append("rect").attr("x", cx(i) - bw / 2).attr("y", yV(d.n)).attr("width", bw).attr("height", Math.max(0, 128 - yV(d.n))).attr("rx", 3).attr("fill", last ? K.o : K.v).attr("opacity", d.partiel && !last ? 0.55 : 1);
+      svg.append("text").attr("x", cx(i)).attr("y", yV(d.n) - 5).attr("text-anchor", "middle").attr("font-size", 11.5).attr("font-weight", 700).attr("fill", K.ink).text(fmt(d.n));
+      svg.append("text").attr("x", cx(i)).attr("y", 145).attr("text-anchor", "middle").attr("font-size", 11).attr("fill", K.mut).text(d.lab + (d.partiel ? " (en cours)" : ""));
+    });
+    svg.append("text").attr("x", 0).attr("y", 170).attr("font-size", 12).attr("font-weight", 700).attr("fill", K.v).text(o.qui ? `Taux de refus (${o.qui})` : "Taux de refus de l'équipe");
+    svg.append("line").attr("x1", l).attr("x2", W - r).attr("y1", 238).attr("y2", 238).attr("stroke", K.line);
+    const pts2 = H6.map((d, i) => [cx(i), yR(d.tR)]).filter((p, i) => H6[i].n);
+    svg.append("path").attr("d", d3.line()(pts2)).attr("fill", "none").attr("stroke", K.bad).attr("stroke-width", 2);
+    H6.forEach((d, i) => { if (!d.n) return; svg.append("circle").attr("cx", cx(i)).attr("cy", yR(d.tR)).attr("r", 4.5).attr("fill", K.bad).attr("stroke", "#fff").attr("stroke-width", 2);
+      svg.append("text").attr("x", cx(i)).attr("y", yR(d.tR) - 9).attr("text-anchor", "middle").attr("font-size", 11).attr("font-weight", 700).attr("fill", K.ink).text(p1(d.tR)); });
+    H6.forEach((d, i) => svg.append("text").attr("x", cx(i)).attr("y", 255).attr("text-anchor", "middle").attr("font-size", 11).attr("fill", K.mut).text(d.lab));
+    return { svg: svg.node().outerHTML, w: W, h: Ht };
+  }
+  /** Les chargés à montrer dans les graphiques (les 28 premiers, puis « Autres chargés »). */
+  function chItems(S) {
+    const L = S.rows.filter(o => o.n > 0 && o.lab !== NC), nc = S.rows.find(o => o.lab === NC && o.n);
+    let out = L;
+    if (L.length > 28) { const rest = L.slice(27), z = { lab: `Autres chargés (${rest.length})`, n: 0 }; SORD.forEach(k => z[k] = 0); rest.forEach(o => { z.n += o.n; SORD.forEach(k => z[k] += o[k]); }); out = L.slice(0, 27).concat([z]); }
+    return nc ? out.concat([nc]) : out;
+  }
+
+  /* ---------- rapport PDF (page HTML A4 paysage, imprimée ou enregistrée en PDF) ---------- */
+  const RCSS = `@page{size:A4 landscape;margin:8mm}
+*{box-sizing:border-box}
+body{margin:0;font-family:${FONT};color:${K.ink};background:#E9E4EF;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.page{width:281mm;min-height:194mm;margin:14px auto;background:#fff;padding:7mm 9mm 5mm;display:flex;flex-direction:column;gap:10px;box-shadow:0 8px 30px rgba(46,26,71,.18);position:relative;break-after:page;page-break-after:always}
+.page:last-child{break-after:auto;page-break-after:auto}
+.page::before{content:"";position:absolute;left:0;right:0;top:0;height:5px;background:linear-gradient(90deg,${K.v} 0,${K.v} 62%,${K.o} 62%)}
+.hd{display:flex;justify-content:space-between;align-items:center;gap:16px;padding-bottom:7px;border-bottom:2px solid ${K.v}}
+.hl{display:flex;align-items:center;gap:14px}.hl img{height:42px;width:auto}
+.hd small{display:block;font-size:10.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:${K.mut}}
+.hd h1{margin:1px 0 0;font-size:25px;line-height:1.1;color:${K.v};letter-spacing:-.01em}
+.hr{text-align:right;font-size:11.5px;color:${K.mut};line-height:1.45}.hr b{display:block;color:${K.ink};font-size:15px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px}.chips span{border:1px solid ${K.line};border-radius:999px;padding:3px 10px;color:${K.ink}}.chips span b{color:${K.v}}
+.conf{border:1.5px solid ${K.o};border-radius:10px;padding:6px 12px;font-size:12px;font-weight:600}
+h2{margin:0 0 6px;font-size:15px;color:${K.v}}
+.sub{font-size:11px;color:${K.mut};font-weight:400;margin-left:8px}
+.kpis{display:grid;grid-template-columns:repeat(6,1fr);gap:9px}
+.k{border:1px solid ${K.line};border-top:5px solid var(--a);border-radius:10px;padding:8px 11px 9px}
+.k span{display:block;font-size:10.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:${K.mut}}
+.k b{display:block;font-size:30px;line-height:1.15;letter-spacing:-.02em;color:${K.ink};font-variant-numeric:tabular-nums}
+.k i{display:block;font-style:normal;font-size:11.5px;color:${K.mut}}
+.k em{display:block;font-style:normal;font-size:12px;font-weight:700;margin-top:3px}
+.up{color:${K.ok}}.dn{color:${K.bad}}.nt{color:${K.v2}}
+.row{display:grid;gap:12px;align-items:start}
+.card{border:1px solid ${K.line};border-radius:10px;padding:9px 12px;break-inside:avoid;page-break-inside:avoid}
+.pod{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;align-items:end;margin-top:4px}
+.pod div{border-radius:10px 10px 4px 4px;text-align:center;padding:8px 6px;color:#fff;background:${K.v}}
+.pod .r1{background:${K.o};color:${K.ink};min-height:132px}.pod .r2{min-height:112px}.pod .r3{min-height:96px;background:${K.v2}}
+.pod strong{display:block;font-size:26px;line-height:1}.pod u{display:block;text-decoration:none;font-size:12.5px;font-weight:700;margin:5px 0 2px;word-break:break-word}.pod small{font-size:11.5px}
+.rep{margin:8px 0 0;padding:0;list-style:none;font-size:12px}.rep li{padding:4px 0;border-top:1px solid ${K.soft}}.rep b{color:${K.v}}
+table{width:100%;border-collapse:collapse;font-size:11.2px}
+th{background:${K.v};color:#fff;text-align:left;font-size:9.5px;letter-spacing:.02em;text-transform:uppercase;padding:5px 4px;font-weight:700;line-height:1.15;vertical-align:bottom}
+td{padding:3.5px 4px;border-bottom:1px solid #ECE6F2}
+table.big{font-size:12.5px}table.big td{padding:6px 5px}
+td.nm{white-space:nowrap;max-width:210px;overflow:hidden;text-overflow:ellipsis}.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+tbody tr:nth-child(even) td{background:#FAF8FC}
+tr.tot td{font-weight:800;border-top:2px solid ${K.ink};background:#FFF3E0 !important}
+tr.nc td{color:${K.mut};font-style:italic}
+.mb{display:inline-block;height:7px;border-radius:2px;background:${K.o};vertical-align:middle;margin-right:5px}
+.hiR{color:${K.bad};font-weight:800}
+.lect{margin:0;padding:0 0 0 20px;font-size:15px;line-height:1.6;columns:2;column-gap:34px}.lect li{margin:0 0 12px;break-inside:avoid}
+.ess{margin:0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.ess li{font-size:12.5px;line-height:1.45;border-left:4px solid ${K.o};padding:2px 0 2px 10px}
+.note{font-size:10.5px;color:${K.mut};margin:0}
+.ft{margin-top:auto;display:flex;justify-content:space-between;gap:20px;font-size:10px;color:${K.mut};border-top:1px solid ${K.line};padding-top:5px}.ft b{color:${K.ink}}
+body.cap{background:#fff}body.cap .page{width:1123px;min-height:794px;margin:0;box-shadow:none}
+@media print{body{background:#fff}.page{margin:0;box-shadow:none;width:auto;min-height:0;padding:2mm 1mm 0}.page::before{top:0}.ft{margin-top:12px}}`;
+
+  /** Construit la page HTML complète du rapport. */
+  function rapportHtml(X) {
+    const { R, S, I, H, pLab } = X, T = R.tot, PT = S.PT, h = esc;
+    const LOGO = (document.querySelector("header .logo") || {}).src || "";
+    const pages = [];
+    const head = sub => `<header class="hd"><div class="hl">${LOGO ? `<img src="${LOGO}" alt="Allo Assistance">` : ""}<div><small>Allo Assistance · ${h(sub)}</small><h1>${h(I.h1)}</h1></div></div><div class="hr"><b>${h(I.per.charAt(0).toUpperCase() + I.per.slice(1))}</b>Établi par ${h(I.who)}<br>le ${h(I.edit)}</div></header>`;
+    const foot = () => `<footer class="ft"><span>Dossiers comptés à leur date de création (heure d'Alger), semaine du dimanche au samedi. Statuts : ceux des dossiers créés par chaque chargé.${A.sel.size ? " Document individuel : chiffres des chargés choisis uniquement." : ""}</span><span><b>Allo Assistance</b> · document interne · page ${pages.length + 1} / §N§</span></footer>`;
+    const chips = `<div class="chips"><span>Période : <b>${h(I.per)}</b></span><span>Compagnie : <b>${h(I.cie)}</b></span><span>Activité : <b>${h(I.act)}</b></span><span>Chargés : <b>${h(A.sel.size ? (A.sel.size === 1 ? I.sel[0] : `${A.sel.size} chargés choisis`) : "tous")}</b></span>${PT ? `<span>Comparaison : <b>${h(pLab)}</b></span>` : ""}</div>`;
+    const conf = A.sel.size ? `<div class="conf">Document individuel, limité à ${h(liste(I.sel))} : il ne contient que ${A.sel.size === 1 ? "ses" : "leurs"} chiffres. Les moyennes et parts sont calculées sur ces seuls dossiers.</div>` : "";
+    // cartes : bon sens d'évolution (1 : hausse favorable, -1 : défavorable, 0 : neutre)
+    const card = (lab, val, sub, e, txt, good, a) => { const sg = sens(e), cls = !PT || e == null ? "" : sg === 0 || good === 0 ? "nt" : sg === good ? "up" : "dn";
+      return `<div class="k" style="--a:${a}"><span>${lab}</span><b>${val}</b><i>${sub}</i><em class="${cls}">${PT ? `${txt} <small style="font-weight:400;color:${K.mut}">vs ${h(pCourt)}</small>` : "&nbsp;"}</em></div>`; };
+    const pR = PT ? ratio(PT.ref, PT.n) : 0, pC = PT ? ratio(PT.clo, PT.n) : 0, pCourt = A.mode === "m" ? pLab.split(" ")[0] : "période préc.";
+    const kpis = `<div class="kpis">
+      ${card("Dossiers créés", fmt(T.n), `${fmt(S.k)} ${pl(S.k, "chargé")} actif${S.k > 1 ? "s" : ""}`, PT && evo(T.n, PT.n), PT && evoTxt(evo(T.n, PT.n)), 0, K.v)}
+      ${card("Clôturés", fmt(T.clo), `${p1(S.moyC)} des dossiers`, PT && evo(T.clo, PT.clo), PT && evoTxt(evo(T.clo, PT.clo)), 1, SCOL.clo)}
+      ${card("Refusés", fmt(T.ref), `${p1(S.moyR)} des dossiers`, PT && evo(T.ref, PT.ref), PT && evoTxt(evo(T.ref, PT.ref)), -1, SCOL.ref)}
+      ${card("Remboursés", fmt(T.rem), `${p1(ratio(T.rem, T.n))} des dossiers`, PT && evo(T.rem, PT.rem), PT && evoTxt(evo(T.rem, PT.rem)), 0, SCOL.rem)}
+      ${card("Taux de refus", p1(S.moyR), `${fmt(T.ref)} sur ${fmt(T.n)}`, PT ? S.moyR - pR : null, PT && ptsTxt(S.moyR - pR), -1, K.bad)}
+      ${card("Taux de clôture", p1(S.moyC), `${fmt(T.enc)} encore en cours`, PT ? S.moyC - pC : null, PT && ptsTxt(S.moyC - pC), 1, K.ok)}</div>`;
+    const top = S.named.slice(0, 3), ordre = top.length === 3 ? [top[1], top[0], top[2]] : top;
+    const podium = S.named.length >= 2 ? `<div class="pod">${ordre.map(o => `<div class="r${o.rang}"><strong>${o.rang}</strong><u>${h(o.lab)}</u><small>${fmt(o.n)} dossiers · ${p1(o.part)}</small></div>`).join("")}</div>`
+      : S.named.length === 1 ? `<p style="font-size:14px;margin:8px 0"><b>${h(S.named[0].lab)}</b> : ${fmt(S.named[0].n)} dossiers créés.</p>` : `<p class="note">Aucun chargé renseigné sur la période.</p>`;
+    const reperes = [
+      S.best && `<li>Taux de refus le plus faible : <b>${h(S.best.lab)}</b> (${p1(S.best.tR)} sur ${fmt(S.best.n)})</li>`,
+      S.bestClo && `<li>Meilleur taux de clôture : <b>${h(S.bestClo.lab)}</b> (${p1(S.bestClo.tC)})</li>`,
+      S.named.length === 1 && `<li>Dossiers créés par <b>${h(S.named[0].lab)}</b> : <b>${fmt(S.named[0].n)}</b>${S.named[0].pn ? ` (${h(pLab)} : ${fmt(S.named[0].pn)})` : ""}</li>`,
+      S.named.length === 1 && `<li>Taux de refus : <b>${p1(S.named[0].tR)}</b> · taux de clôture : <b>${p1(S.named[0].tC)}</b></li>`,
+      R.hasClp && S.named.length === 1 && `<li>Dossiers clôturés par lui (tous créateurs) : <b>${fmt(S.named[0].clp)}</b></li>`,
+      S.named.length >= 2 && `<li>Volume moyen par chargé : <b>${fmt(Math.round(S.avg))}</b> dossiers</li>`,
+      !A.sel.size && `<li>Dossiers sans chargé renseigné : <b>${fmt(R.nNC)}</b> (${p1(ratio(R.nNC, T.n))})</li>`].filter(Boolean).join("");
+    const ev = chEvol(H, { w: 600, qui: A.sel.size ? (A.sel.size === 1 ? [...A.sel][0] : "chargés choisis") : "" }), LX = lecture(X);
+    const ess = [LX.find(t => /^À accompagner|^Aucun chargé ne s'écarte/.test(t)), LX.find(t => /^Par rapport à/.test(t)), LX.find(t => /^Le taux de refus moyen/.test(t)) || LX.find(t => /^Point fort/.test(t))].filter(Boolean);
+    for (const t of LX) { if (ess.length >= 3) break; if (!ess.includes(t) && !/^Ce document ne porte/.test(t)) ess.push(t); }
+    pages.push(`<section class="page">${head("tableau de bord des chargés d'assistance")}${chips}${conf}${kpis}
+      <div class="row" style="grid-template-columns:1fr 1.25fr"><div class="card"><h2>${S.named.length >= 2 ? `Podium du volume <span class="sub">dossiers créés</span>` : "Repères"}</h2>${S.named.length >= 2 ? podium : ""}<ul class="rep">${reperes}</ul></div>
+      <div class="card"><h2>Évolution sur ${H.length} mois <span class="sub">${A.sel.size ? (A.sel.size === 1 ? "chargé choisi" : "chargés choisis") : "équipe"}, mêmes filtres</span></h2>${ev.svg}</div></div>
+      ${ess.length ? `<div class="card"><h2>À retenir</h2><ul class="ess">${ess.map(t => `<li>${h(t)}</li>`).join("")}</ul></div>` : ""}§FOOT§</section>`);
+    // page 2 : graphiques par chargé
+    const it = chItems(S), bhP = Math.max(9, Math.min(30, Math.floor(520 / Math.max(1, it.length)) - 7));
+    const st = chStack(it, { w: 640, bh: bhP }), rf = chRefus(S, { w: 540, bh: Math.max(9, bhP - 2) });
+    pages.push(`<section class="page">${head("répartition par chargé")}
+      <div class="row" style="grid-template-columns:1.12fr 1fr"><div class="card"><h2>Dossiers créés par chargé <span class="sub">empilés par statut</span></h2>${st.svg}</div>
+      <div class="card"><h2>Taux de refus par chargé <span class="sub">trié du plus élevé au plus faible</span></h2>${rf.svg}</div></div>§FOOT§</section>`);
+    // page 3 : tableau par chargé
+    const max = Math.max(1, ...S.rows.map(o => o.n)), hi = new Set(S.haut.map(o => o.lab));
+    const dR = o => (o.rang && o.prang ? o.prang - o.rang : null);
+    const dRt = o => { const d = dR(o); return d == null ? (o.rang && PT ? "nouveau" : "—") : d > 0 ? `<span class="up">↑ ${d}</span>` : d < 0 ? `<span class="dn">↓ ${-d}</span>` : "="; };
+    const evC = e => (e == null ? "—" : `<span class="${sens(e) > 0 ? "up" : sens(e) < 0 ? "dn" : "nt"}">${evoTxt(e)}</span>`);
+    const trow = o => `<tr class="${o.lab === NC ? "nc" : ""}"><td class="n">${o.rang || "—"}</td><td class="n">${dRt(o)}</td><td class="nm">${h(o.lab)}</td><td class="n"><span class="mb" style="width:${Math.round(40 * o.n / max)}px"></span>${fmt(o.n)}</td>${PT ? `<td class="n">${fmt(o.pn)}</td><td class="n">${evC(o.ev)}</td>` : ""}${SORD.map(k => `<td class="n">${fmt(o[k])}</td>`).join("")}<td class="n${hi.has(o.lab) ? " hiR" : ""}">${o.n ? p1(o.tR) : "—"}</td><td class="n">${o.n ? p1(o.tC) : "—"}</td><td class="n">${p1(o.part)}</td>${R.hasClp ? `<td class="n">${fmt(o.clp)}</td>` : ""}</tr>`;
+    const totR = `<tr class="tot"><td></td><td></td><td>Total</td><td class="n">${fmt(T.n)}</td>${PT ? `<td class="n">${fmt(PT.n)}</td><td class="n">${evC(evo(T.n, PT.n))}</td>` : ""}${SORD.map(k => `<td class="n">${fmt(T[k])}</td>`).join("")}<td class="n">${p1(S.moyR)}</td><td class="n">${p1(S.moyC)}</td><td class="n">100 %</td>${R.hasClp ? `<td class="n">${fmt(S.rows.reduce((s, o) => s + o.clp, 0))}</td>` : ""}</tr>`;
+    pages.push(`<section class="page">${head("détail par chargé")}<div><h2>Par chargé d'assistance <span class="sub">rang au volume${PT ? `, comparaison avec ${h(pLab)}` : ""} · en rouge : taux de refus nettement au-dessus de la moyenne</span></h2>
+      <table id="rCh"${S.rows.length <= 16 ? ' class="big"' : ""}><thead><tr><th class="n">Rang</th><th class="n">${PT ? "Var." : ""}</th><th>Chargé d'assistance</th><th class="n">Créés</th>${PT ? `<th class="n">${A.mode === "m" ? "Mois préc." : "Période préc."}</th><th class="n">Évolution</th>` : ""}${SORD.map(k => `<th class="n">${k === "ann" ? "Annulés" : SLAB[k]}</th>`).join("")}<th class="n">Taux refus</th><th class="n">Taux clôture</th><th class="n">Part</th>${R.hasClp ? `<th class="n">Clôturés par lui</th>` : ""}</tr></thead>
+      <tbody>${S.rows.map(trow).join("")}${totR}</tbody></table></div>§FOOT§</section>`);
+    // page 4 : compagnies et prestataires
+    const cs = chStack(R.cieL, { w: 520, lw: 120, bh: 16 });
+    const crow = (o, tot) => `<tr class="${tot ? "tot" : ""}"><td>${tot ? "Total" : h(o.lab)}</td><td class="n">${fmt(o.n)}</td>${SORD.map(k => `<td class="n">${fmt(o[k])}</td>`).join("")}<td class="n">${p1(ratio(o.ref, o.n))}</td><td class="n">${p1(ratio(o.n, T.n))}</td></tr>`;
+    const P10 = R.prL.slice(0, 10), cies = R.prCies.filter(c => P10.some(p => p.c[c]));
+    pages.push(`<section class="page">${head("compagnies et prestataires")}
+      <div class="row" style="grid-template-columns:1fr 1fr"><div class="card"><h2>Répartition par compagnie</h2>${cs.svg}
+        <table id="rCie" style="margin-top:8px"><thead><tr><th>Compagnie</th><th class="n">Dossiers</th>${SORD.map(k => `<th class="n">${k === "ann" ? "Annulés" : SLAB[k]}</th>`).join("")}<th class="n">Taux refus</th><th class="n">Part</th></tr></thead><tbody>${R.cieL.map(o => crow(o)).join("")}${crow(T, true)}</tbody></table></div>
+      <div class="card"><h2>Top 10 des prestataires <span class="sub">dossiers traités, tous statuts</span></h2>
+        <table id="rPr"><thead><tr><th class="n">#</th><th>Prestataire</th>${cies.map(c => `<th class="n">${h(c)}</th>`).join("")}<th class="n">Total</th><th class="n">Part</th></tr></thead><tbody>
+        ${P10.map((p, i) => `<tr><td class="n">${i + 1}</td><td class="nm" style="max-width:190px">${h(p.lab)}</td>${cies.map(c => `<td class="n">${p.c[c] ? fmt(p.c[c]) : ""}</td>`).join("")}<td class="n"><b>${fmt(p.n)}</b></td><td class="n">${p1(ratio(p.n, T.n))}</td></tr>`).join("") || `<tr><td colspan="4">Aucun prestataire sur la période.</td></tr>`}</tbody></table>
+        <p class="note" style="margin-top:6px">${fmt(R.prL.length)} ${pl(R.prL.length, "prestataire")} sur la période ; les dix premiers traitent ${p1(ratio(P10.reduce((s, p) => s + p.n, 0), T.n))} des dossiers.${R.nSansPr ? ` ${fmt(R.nSansPr)} ${pl(R.nSansPr, "dossier")} sans prestataire (refus, annulations, appels informatifs) n'y figure${R.nSansPr > 1 ? "nt" : ""} pas.` : ""}</p></div></div>§FOOT§</section>`);
+    // page 5 : lecture
+    pages.push(`<section class="page">${head("lecture et commentaires")}<div><h2>Lecture et commentaires <span class="sub">${h(I.per)}</span></h2>
+      <ol class="lect" id="rLect">${LX.map(t => `<li>${h(t)}</li>`).join("")}</ol></div>
+      <p class="note">Repères : un taux est dit « nettement au-dessus » quand il dépasse la moyenne d'au moins ${pts(Math.max(0.05, S.moyR * 0.5)).replace("+", "")} et compte au moins 3 refus ; les chargés de moins de ${S.minN} dossiers ne sont pas classés dans les écarts.</p>§FOOT§</section>`);
+    const N = pages.length;
+    const body = pages.map((p, i) => p.replace("§FOOT§", foot().replace(`page ${pages.length + 1}`, `page ${i + 1}`).replace("§N§", N))).join("");
+    return `<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${h(I.titre)}</title><meta name="author" content="${h(I.who)}"><meta name="description" content="${h(I.h1)} – ${h(I.per)}"><style>${RCSS}</style></head><body>${body}</body></html>`;
+  }
+
+  /** PDF téléchargeable : chaque page est photographiée puis posée sur une page A4 paysage. */
+  async function pdfBlob(html, I, onStep) {
+    await loadJs(CDN + "html2canvas/1.4.1/html2canvas.min.js", () => window.html2canvas);
+    await loadJs(CDN + "jspdf/2.5.1/jspdf.umd.min.js", () => window.jspdf && window.jspdf.jsPDF);
+    const fr = document.createElement("iframe");
+    fr.style.cssText = "position:fixed;left:-20000px;top:0;width:1123px;height:800px;border:0;visibility:hidden";
+    document.body.appendChild(fr);
+    try {
+      const doc = fr.contentDocument; doc.open(); doc.write(html.replace("<body>", '<body class="cap">')); doc.close();
+      await new Promise(r => { if (doc.readyState === "complete") r(); else fr.onload = r; setTimeout(r, 3000); });
+      await new Promise(r => setTimeout(r, 200));
+      const J = window.jspdf.jsPDF, pdf = new J({ orientation: "landscape", unit: "mm", format: "a4", compress: true });
+      const lat = s => String(s).replace(/[–—]/g, "-").replace(/[’]/g, "'");
+      pdf.setProperties({ title: lat(I.titre), author: lat(I.who), creator: lat(I.who), subject: lat(I.h1 + " - " + I.per), keywords: "Allo Assistance" });
+      const pages = [...doc.querySelectorAll(".page")];
+      for (let i = 0; i < pages.length; i++) {
+        if (onStep) onStep(i + 1, pages.length);
+        const cv = await window.html2canvas(pages[i], { scale: 2, backgroundColor: "#ffffff", logging: false, windowWidth: 1123 });
+        const W = 297, Hh = 210, r = Math.min(W / cv.width, Hh / cv.height), w = cv.width * r, hh = cv.height * r;
+        if (i) pdf.addPage("a4", "landscape");
+        pdf.addImage(cv.toDataURL("image/jpeg", 0.92), "JPEG", (W - w) / 2, (Hh - hh) / 2, w, hh);
+      }
+      const u8 = new Uint8Array(pdf.output("arraybuffer")), tag = "jsPDF " + J.version, rep = "Allo360".padEnd(tag.length, " ");
+      const enc = s => [...s].map(c => c.charCodeAt(0)), a = enc("(" + tag + ")");
+      outer: for (let i = 0; i < u8.length - a.length; i++) { for (let j = 0; j < a.length; j++) if (u8[i + j] !== a[j]) continue outer; u8.set(enc("(" + rep + ")"), i); }
+      return new Blob([u8], { type: "application/pdf" });
+    } finally { fr.remove(); }
+  }
+  /** Enregistre un fichier (service de téléchargement de la page, sinon lien direct). */
+  async function enregistrer(filename, data, type) {
+    if (downloads) { await downloads.save({ filename, data }); return; }
+    const a = document.createElement("a"); a.href = URL.createObjectURL(data instanceof Blob ? data : new Blob([data], { type: type || "application/octet-stream" }));
+    a.download = filename; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+  }
+  /** Ouvre l'aperçu du rapport ; de là : imprimer / enregistrer en PDF, ou télécharger le PDF. */
+  function ouvrirRapport(R, btn) {
+    let X, html;
+    try { X = contexte(R); html = rapportHtml(X); } catch (e) { console.error(e); toast("Rapport impossible : " + (e.message || e)); return; }
+    A.rap = { html, titre: X.I.titre, fichier: X.I.pdf, auteur: X.I.who };
+    let d = document.getElementById("dlgActRap"); if (d) d.remove();
+    d = document.createElement("dialog"); d.id = "dlgActRap"; d.style.cssText = "width:min(1260px,98vw);max-width:98vw";
+    d.innerHTML = `<div class="dlg"><header><h2>Rapport PDF · ${esc(X.I.h1.toLowerCase())}</h2><p>${esc(X.I.per)}${A.sel.size ? ` · limité à ${esc(liste(X.I.sel))}` : ""} · aperçu du document à envoyer à l'équipe.</p></header>
+      <div class="body" style="padding:0"><iframe id="actRapF" title="Aperçu du rapport" style="width:100%;height:66vh;border:0;border-radius:8px;background:#E9E4EF"></iframe></div>
+      <div class="err" id="actRapErr" style="padding:4px 16px 0"></div>
+      <footer><span class="muted" style="font-size:12.5px;margin-right:auto">« Imprimer » puis « Enregistrer au format PDF » donne un PDF net, au nom proposé.</span><button class="btn" id="actRapNo">Fermer</button><button class="btn" id="actRapDl">⬇️ Télécharger le PDF</button><button class="btn pri" id="actRapPr">🖨️ Imprimer / Enregistrer en PDF</button></footer></div>`;
+    document.body.appendChild(d);
+    const fr = d.querySelector("#actRapF"), err = t => { const e = d.querySelector("#actRapErr"); e.textContent = t || ""; };
+    fr.srcdoc = html;
+    d.querySelector("#actRapNo").onclick = () => { d.close(); d.remove(); };
+    d.querySelector("#actRapPr").onclick = () => {
+      const w = fr.contentWindow; if (!w) return;
+      const old = document.title; document.title = X.I.titre;
+      try { w.focus(); w.print(); } catch (e) { err("L'impression est bloquée dans cette vue : utilisez « Télécharger le PDF »."); }
+      finally { setTimeout(() => { document.title = old; }, 1500); }
+      try { logEvent("Rapport des chargés d'assistance", X.I.per, "impression PDF", "a"); } catch (e) { }
+    };
+    const dl = d.querySelector("#actRapDl");
+    dl.onclick = async () => {
+      dl.disabled = true; err("");
+      try { const blob = await pdfBlob(html, X.I, (i, n) => err(`Mise en page du PDF : page ${i} / ${n}…`)); await enregistrer(X.I.pdf, blob, "application/pdf"); err(""); toast("Rapport PDF téléchargé."); try { logEvent("Rapport des chargés d'assistance", X.I.per, "PDF téléchargé", "a"); } catch (e) { } }
+      catch (e) { err(e && e.code === "declined" ? "" : "Téléchargement impossible : " + (e.message || e) + ". Utilisez « Imprimer / Enregistrer en PDF »."); }
+      finally { dl.disabled = false; }
+    };
+    d.showModal();
+  }
+
+  /* ---------- classeur Excel mis en forme (ExcelJS chargé à la demande) ---------- */
+  const ARGB = c => "FF" + c.replace("#", "").toUpperCase();
+  const FILL = c => ({ type: "pattern", pattern: "solid", fgColor: { argb: ARGB(c) } });
+  const THIN = { style: "thin", color: { argb: ARGB(K.line) } }, BOX = { top: THIN, left: THIN, bottom: THIN, right: THIN };
+  const F0 = "#,##0", FP = "0.0%", FEV = "+0.0%;-0.0%;0.0%", FRG = "+0;-0;0";
+  /** SVG → image PNG (base64) pour l'insérer dans le classeur. */
+  async function svgPng(g) {
+    const src = g.svg.replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" ');
+    const img = new Image(); img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(src);
+    await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error("image")); });
+    const cv = document.createElement("canvas"); cv.width = g.w * 2; cv.height = g.h * 2; const c = cv.getContext("2d");
+    c.fillStyle = "#fff"; c.fillRect(0, 0, cv.width, cv.height); c.drawImage(img, 0, 0, cv.width, cv.height);
+    return cv.toDataURL("image/png");
+  }
+  function mise(ws, opts) {
+    ws.pageSetup = Object.assign({ paperSize: 9, orientation: "landscape", fitToPage: true, fitToWidth: 1, fitToHeight: 0, horizontalCentered: true, margins: { left: 0.4, right: 0.4, top: 0.5, bottom: 0.6, header: 0.3, footer: 0.3 } }, opts || {});
+    ws.headerFooter = { oddFooter: "&L&8Allo Assistance · document interne&R&8Page &P / &N" };
+  }
+  /** Bandeau de titre d'une feuille (lignes 1 et 2), sur n colonnes. */
+  function bandeau(ws, n, titre, sous) {
+    ws.mergeCells(1, 1, 1, n); const t = ws.getCell(1, 1); t.value = titre; t.font = { size: 16, bold: true, color: { argb: "FFFFFFFF" } }; t.fill = FILL(K.v); t.alignment = { vertical: "middle", indent: 1 };
+    ws.getRow(1).height = 30;
+    ws.mergeCells(2, 1, 2, n); const s = ws.getCell(2, 1); s.value = sous; s.font = { size: 10, color: { argb: ARGB(K.ink) } }; s.fill = FILL(K.soft); s.alignment = { vertical: "middle", indent: 1, wrapText: true };
+    ws.getRow(2).height = 30;
+    for (let c = 1; c <= n; c++) ws.getCell(3, c).fill = FILL(K.o);
+    ws.getRow(3).height = 4;
+  }
+  /** Tableau de détail : en-tête figé, filtres automatiques, ligne de total (formules + valeurs). */
+  function tableau(ws, cols, data, total, hr = 5) {
+    cols.forEach((c, i) => { ws.getColumn(i + 1).width = c.w || 12; const x = ws.getCell(hr, i + 1); x.value = c.h; x.font = { bold: true, size: 10, color: { argb: "FFFFFFFF" } }; x.fill = FILL(K.v); x.alignment = { horizontal: c.t ? "left" : "center", vertical: "middle", wrapText: true }; x.border = BOX; });
+    ws.getRow(hr).height = 32;
+    data.forEach((r, j) => {
+      const row = ws.getRow(hr + 1 + j);
+      r.forEach((v, i) => { const x = row.getCell(i + 1); x.value = v == null ? null : v; x.border = BOX; if (cols[i].f && typeof v === "number") x.numFmt = cols[i].f; x.alignment = { horizontal: cols[i].t ? "left" : "right" }; x.font = { size: 10, bold: i === 0 && !!cols[i].t, italic: r[0] === NC && i === 0, color: { argb: ARGB(r[0] === NC ? K.mut : K.ink) } }; if (j % 2) x.fill = FILL("#FAF8FC"); });
+    });
+    const a = hr + 1, b = hr + data.length, tr = b + 1;
+    if (total) {
+      const row = ws.getRow(tr);
+      total.forEach((v, i) => { const x = row.getCell(i + 1); x.value = v; x.font = { bold: true, size: 10.5 }; x.fill = FILL("#FFF0D9"); x.border = Object.assign({}, BOX, { top: { style: "medium", color: { argb: ARGB(K.o) } } }); if (cols[i].f) x.numFmt = cols[i].f; x.alignment = { horizontal: cols[i].t ? "left" : "right" }; });
+      row.height = 18;
+    }
+    ws.views = [{ state: "frozen", ySplit: hr, xSplit: 1, topLeftCell: ws.getCell(hr + 1, 2).address, activeCell: "A1", showGridLines: false }];
+    if (data.length) ws.autoFilter = { from: { row: hr, column: 1 }, to: { row: b, column: cols.length } };
+    mise(ws, { printTitlesRow: `${hr}:${hr}` });
+    return { a, b, tr, L: i => ws.getColumn(i + 1).letter };
+  }
+  // tableau vide (b < a) : valeur seule, sinon SUM(X6:X5) posé en X6 ferait une référence circulaire
+  const SUM = (L, a, b, res) => (b < a ? res : { formula: `SUM(${L}${a}:${L}${b})`, result: res });
+  const DIV = (x, y, res) => ({ formula: `IF(${y}>0,${x}/${y},0)`, result: res });
+
+  /** Export Excel principal ; en cas d'échec de chargement, ancien export simple. */
+  async function exporterXlsx(R, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      try { await loadJs(CDN + "exceljs/4.4.0/exceljs.min.js", () => window.ExcelJS); }
+      catch (e) { toast("Mise en forme Excel indisponible (connexion ?) : export simple à la place."); exporter(R); return; }
+      const X = contexte(R), wb = await classeur(X), buf = await wb.xlsx.writeBuffer();
+      A.xlsx = { fichier: X.I.xlsx };
+      await enregistrer(X.I.xlsx, buf, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      try { logEvent("Analyse des chargés exportée", X.I.per, "Excel", "a"); } catch (e) { }
+    } catch (e) { if (!(e && e.code === "declined")) { console.error(e); toast("Export Excel impossible : " + (e.message || e)); } }
+    finally { if (btn) btn.disabled = false; }
+  }
+  /** Construit le classeur (feuilles : Tableau de bord, Synthèse, Par chargé, Par compagnie, Par prestataire). */
+  async function classeur(X) {
+    const { R, S, I, H, pLab } = X, T = R.tot, PT = S.PT, E = window.ExcelJS;
+    const wb = new E.Workbook(), now = new Date();
+    wb.creator = I.who; wb.lastModifiedBy = I.who; wb.title = "Analyse des chargés d'assistance"; wb.subject = I.per; wb.company = "Allo Assistance";
+    wb.keywords = "Allo Assistance; chargés d'assistance"; wb.created = now; wb.modified = now;
+    const sous = `Période : ${I.per} (du ${isoOf(R.f).split("-").reverse().join("/")} au ${isoOf(R.t).split("-").reverse().join("/")}) · Compagnie : ${I.cie} · Activité : ${I.act} · Chargés : ${I.ch} · Établi par ${I.who}, le ${I.edit}`;
+
+    /* --- Tableau de bord --- */
+    const wd = wb.addWorksheet("Tableau de bord", { properties: { tabColor: { argb: ARGB(K.o) } } });
+    for (let c = 1; c <= 12; c++) wd.getColumn(c).width = 13;
+    bandeau(wd, 12, I.titre, sous);
+    wd.views = [{ showGridLines: false }];
+    let r = 4;
+    if (A.sel.size) { wd.mergeCells(r, 1, r, 12); const c = wd.getCell(r, 1); c.value = `Document individuel, limité à ${liste(I.sel)} : il ne contient que ${A.sel.size === 1 ? "ses" : "leurs"} chiffres.`; c.font = { bold: true, size: 10.5, color: { argb: ARGB(K.ink) } }; c.border = { top: { style: "medium", color: { argb: ARGB(K.o) } }, bottom: { style: "medium", color: { argb: ARGB(K.o) } }, left: { style: "medium", color: { argb: ARGB(K.o) } }, right: { style: "medium", color: { argb: ARGB(K.o) } } }; wd.getRow(r).height = 20; r++; }
+    r++;
+    const pR = PT ? ratio(PT.ref, PT.n) : 0, pC = PT ? ratio(PT.clo, PT.n) : 0;
+    const cartes = [
+      ["Dossiers créés", T.n, F0, `${fmt(S.k)} ${pl(S.k, "chargé")} actif${S.k > 1 ? "s" : ""}`, PT && evo(T.n, PT.n), PT && evoTxt(evo(T.n, PT.n)), 0, K.v],
+      ["Clôturés", T.clo, F0, `${p1(S.moyC)} des dossiers`, PT && evo(T.clo, PT.clo), PT && evoTxt(evo(T.clo, PT.clo)), 1, SCOL.clo],
+      ["Refusés", T.ref, F0, `${p1(S.moyR)} des dossiers`, PT && evo(T.ref, PT.ref), PT && evoTxt(evo(T.ref, PT.ref)), -1, SCOL.ref],
+      ["Remboursés", T.rem, F0, `${p1(ratio(T.rem, T.n))} des dossiers`, PT && evo(T.rem, PT.rem), PT && evoTxt(evo(T.rem, PT.rem)), 0, SCOL.rem],
+      ["Taux de refus", S.moyR, FP, `${fmt(T.ref)} sur ${fmt(T.n)}`, PT ? S.moyR - pR : null, PT && ptsTxt(S.moyR - pR), -1, K.bad],
+      ["Taux de clôture", S.moyC, FP, `${fmt(T.enc)} encore en cours`, PT ? S.moyC - pC : null, PT && ptsTxt(S.moyC - pC), 1, K.ok]];
+    cartes.forEach(([lab, val, f, sub, e, txt, good, col], i) => {
+      const c = 1 + i * 2;
+      wd.mergeCells(r, c, r, c + 1); wd.mergeCells(r + 1, c, r + 2, c + 1); wd.mergeCells(r + 3, c, r + 3, c + 1); wd.mergeCells(r + 4, c, r + 4, c + 1);
+      const a = wd.getCell(r, c); a.value = lab.toUpperCase(); a.font = { bold: true, size: 9, color: { argb: "FFFFFFFF" } }; a.fill = FILL(col); a.alignment = { horizontal: "center", vertical: "middle" };
+      const v = wd.getCell(r + 1, c); v.value = val; v.numFmt = f; v.font = { bold: true, size: 24, color: { argb: ARGB(K.ink) } }; v.alignment = { horizontal: "center", vertical: "middle" };
+      const s = wd.getCell(r + 3, c); s.value = sub; s.font = { size: 9, color: { argb: ARGB(K.mut) } }; s.alignment = { horizontal: "center" };
+      const sg = sens(e), ec = !PT || e == null || sg === 0 || good === 0 ? K.v2 : sg === good ? K.ok : K.bad;
+      const w = wd.getCell(r + 4, c); w.value = PT ? `${txt} vs ${pLab}` : "pas de période précédente"; w.font = { bold: true, size: 9, color: { argb: ARGB(PT ? ec : K.mut) } }; w.alignment = { horizontal: "center", wrapText: true };
+      for (let rr = r + 1; rr <= r + 4; rr++) for (let cc = c; cc <= c + 1; cc++) { const x = wd.getCell(rr, cc); x.fill = FILL("#FFFFFF"); x.border = { left: cc === c ? { style: "thin", color: { argb: ARGB(col) } } : undefined, right: cc === c + 1 ? { style: "thin", color: { argb: ARGB(col) } } : undefined, bottom: rr === r + 4 ? { style: "medium", color: { argb: ARGB(col) } } : undefined }; }
+    });
+    wd.getRow(r).height = 20; wd.getRow(r + 1).height = 22; wd.getRow(r + 2).height = 22; wd.getRow(r + 4).height = 26;
+    r += 6;
+    // top 3 et repères
+    const sect = (row, c1, c2, txt) => { wd.mergeCells(row, c1, row, c2); const x = wd.getCell(row, c1); x.value = txt; x.font = { bold: true, size: 12, color: { argb: ARGB(K.v) } }; x.border = { bottom: { style: "medium", color: { argb: ARGB(K.o) } } }; };
+    sect(r, 1, 6, "Top 3 des chargés (dossiers créés)"); sect(r, 8, 12, "Repères");
+    const podium = S.named.slice(0, 3);
+    podium.forEach((o, i) => {
+      const rr = r + 1 + i, m = wd.getCell(rr, 1); m.value = `${o.rang}${o.rang === 1 ? "er" : "e"}`; m.font = { bold: true, size: 14, color: { argb: "FFFFFFFF" } }; m.fill = FILL(o.rang === 1 ? K.o : o.rang === 2 ? K.v : K.v2); m.alignment = { horizontal: "center", vertical: "middle" };
+      wd.mergeCells(rr, 2, rr, 4); const nm = wd.getCell(rr, 2); nm.value = o.lab; nm.font = { bold: true, size: 12 }; nm.alignment = { vertical: "middle", indent: 1 };
+      const n = wd.getCell(rr, 5); n.value = o.n; n.numFmt = F0; n.font = { bold: true, size: 12 }; n.alignment = { vertical: "middle" };
+      const p = wd.getCell(rr, 6); p.value = o.part; p.numFmt = FP; p.font = { size: 11, color: { argb: ARGB(K.mut) } }; p.alignment = { vertical: "middle" };
+      wd.getRow(rr).height = 24;
+    });
+    if (!podium.length) { wd.mergeCells(r + 1, 1, r + 1, 6); wd.getCell(r + 1, 1).value = "Aucun chargé renseigné sur la période."; }
+    const rep = [S.best && ["Taux de refus le plus faible", `${S.best.lab} (${p1(S.best.tR)})`], S.bestClo && ["Meilleur taux de clôture", `${S.bestClo.lab} (${p1(S.bestClo.tC)})`],
+      S.named.length >= 2 && ["Volume moyen par chargé", `${fmt(Math.round(S.avg))} dossiers`], !A.sel.size && ["Dossiers sans chargé", `${fmt(R.nNC)} (${p1(ratio(R.nNC, T.n))})`],
+      S.haut.length && ["Refus au-dessus de la moyenne", liste(S.haut.slice(0, 3).map(o => o.lab))]].filter(Boolean);
+    rep.forEach(([k, v], i) => { const rr = r + 1 + i; wd.mergeCells(rr, 8, rr, 9); wd.mergeCells(rr, 10, rr, 12); const a = wd.getCell(rr, 8); a.value = k; a.font = { size: 10, color: { argb: ARGB(K.mut) } }; a.alignment = { vertical: "middle", wrapText: true }; const b = wd.getCell(rr, 10); b.value = v; b.font = { bold: true, size: 10.5 }; b.alignment = { vertical: "middle", wrapText: true }; if (i >= 3) wd.getRow(rr).height = 24; });
+    r += 1 + Math.max(3, rep.length) + 1;
+    // graphiques en images
+    const it = chItems(S), many = it.length > 18;
+    const G = [["Évolution sur " + H.length + " mois (équipe, mêmes filtres)", chEvol(H, { w: 600, qui: A.sel.size ? (A.sel.size === 1 ? [...A.sel][0] : "chargés choisis") : "" })], ["Dossiers créés par chargé, par statut", chStack(it, { w: 640, bh: many ? 11 : 15 })],
+      ["Taux de refus par chargé", chRefus(S, { w: 540, bh: many ? 10 : 14 })], ["Répartition par compagnie", chStack(R.cieL, { w: 520, lw: 120 })]];
+    const PXC = 13 * 7 + 5, W6 = PXC * 6 - 14;
+    for (let i = 0; i < G.length; i += 2) {
+      let hMax = 0;
+      for (let j = 0; j < 2 && i + j < G.length; j++) {
+        const [tt, g] = G[i + j], c0 = j ? 7 : 1; sect(r, c0, c0 + 5, tt);
+        try { const png = await svgPng(g), id = wb.addImage({ base64: png, extension: "png" }), w = Math.min(W6, g.w), hh = Math.round(g.h * w / g.w);
+          wd.addImage(id, { tl: { col: c0 - 1 + 0.1, row: r + 0.3 }, ext: { width: w, height: hh }, editAs: "oneCell" }); hMax = Math.max(hMax, hh); }
+        catch (e) { wd.getCell(r + 1, c0).value = "Graphique indisponible dans cette vue."; hMax = Math.max(hMax, 20); }
+      }
+      r += 1 + Math.ceil((hMax + 12) / 20) + 1;
+    }
+    wd.mergeCells(r, 1, r, 12); const nt = wd.getCell(r, 1); nt.value = "Le détail est dans les feuilles « Synthèse » (lecture et commentaires), « Par chargé », « Par compagnie » et « Par prestataire »."; nt.font = { italic: true, size: 9.5, color: { argb: ARGB(K.mut) } };
+    mise(wd, { fitToHeight: 0 });
+    wd.pageSetup.printArea = `A1:L${r}`;
+
+    /* --- Synthèse --- */
+    const sy = wb.addWorksheet("Synthèse");
+    [30, 18, 18, 18, 16, 16, 16, 16].forEach((w, i) => sy.getColumn(i + 1).width = w);
+    bandeau(sy, 8, "Synthèse · " + I.h1, sous);
+    sy.views = [{ showGridLines: false }];
+    r = 5;
+    const lab = (row, k, v, f) => { const a = sy.getCell(row, 1); a.value = k; a.font = { bold: true, color: { argb: ARGB(K.mut) } }; sy.mergeCells(row, 2, row, 8); const b = sy.getCell(row, 2); b.value = v; if (f) b.numFmt = f; b.font = { bold: true }; b.alignment = { horizontal: "left", wrapText: true }; };
+    [["Période", I.per], ["Du", isoOf(R.f).split("-").reverse().join("/")], ["Au", isoOf(R.t).split("-").reverse().join("/")], ["Compagnie", I.cie], ["Activité", I.act], ["Chargés", I.ch], ["Établi par", I.who], ["Édité le", I.edit]].forEach(([k, v]) => lab(r++, k, v));
+    r++;
+    const hdr = (row, vals) => vals.forEach((v, i) => { const x = sy.getCell(row, i + 1); x.value = v; x.font = { bold: true, color: { argb: "FFFFFFFF" } }; x.fill = FILL(K.v); x.border = BOX; x.alignment = { horizontal: i ? "right" : "left", wrapText: true, vertical: "middle" }; });
+    hdr(r, ["Indicateur", "Période", PT ? I.prevCol : "", PT ? "Évolution" : ""].slice(0, PT ? 4 : 2)); sy.getRow(r).height = 22; r++;
+    const ind = [["Dossiers créés", T.n, PT && PT.n, F0], ["Clôturés", T.clo, PT && PT.clo, F0], ["Refusés", T.ref, PT && PT.ref, F0], ["Remboursés", T.rem, PT && PT.rem, F0], ["En cours", T.enc, PT && PT.enc, F0], ["Annulés / autres", T.ann, PT && PT.ann, F0],
+      ["Taux de refus", S.moyR, PT && pR, FP], ["Taux de clôture", S.moyC, PT && pC, FP], ["Chargés actifs", S.k, null, F0]];
+    if (!A.sel.size) ind.push(["Dossiers sans chargé renseigné", R.nNC, null, F0]);
+    ind.forEach(([k, v, p, f]) => {
+      const a = sy.getCell(r, 1); a.value = k; a.border = BOX; a.font = { bold: true };
+      const b = sy.getCell(r, 2); b.value = v; b.numFmt = f; b.border = BOX; b.font = { bold: true, size: 11 };
+      if (PT) { const c = sy.getCell(r, 3); c.value = p == null ? "—" : p; c.numFmt = f; c.border = BOX; c.alignment = { horizontal: "right" };
+        const d = sy.getCell(r, 4); d.border = BOX; d.alignment = { horizontal: "right" };
+        if (p != null && f === FP) d.value = ptsTxt(v - p); else if (p) { d.value = (v - p) / p; d.numFmt = FEV; } else d.value = "—"; }
+      r++;
+    });
+    if (PT) { sy.getCell(r, 1).value = `${I.prevCol} : ${pLab}.`; sy.getCell(r, 1).font = { italic: true, size: 9, color: { argb: ARGB(K.mut) } }; r++; }
+    r++;
+    sy.mergeCells(r, 1, r, 8); const lh = sy.getCell(r, 1); lh.value = "Lecture et commentaires"; lh.font = { bold: true, size: 13, color: { argb: "FFFFFFFF" } }; lh.fill = FILL(K.v); lh.alignment = { indent: 1, vertical: "middle" }; sy.getRow(r).height = 22; r++;
+    lecture(X).forEach(t => { sy.mergeCells(r, 1, r, 8); const c = sy.getCell(r, 1); c.value = "•  " + t; c.alignment = { wrapText: true, vertical: "top", indent: 1 }; c.font = { size: 10.5 }; sy.getRow(r).height = Math.max(18, 15 * Math.ceil(t.length / 125) + 5); r++; });
+    mise(sy, { orientation: "portrait" });
+
+    /* --- Par chargé --- */
+    const wc = wb.addWorksheet("Par chargé");
+    const colsC = [{ h: "Chargé d'assistance", w: 30, t: 1 }, { h: "Créés", w: 14, f: F0 }, { h: "Clôturés", f: F0 }, { h: "Refusés", f: F0 }, { h: "Remboursés", f: F0 }, { h: "En cours", f: F0 }, { h: "Annulés / autres", f: F0 },
+      { h: "Taux de refus", f: FP }, { h: "Taux de clôture", f: FP }, { h: "Part du volume", f: FP }, { h: "Rang", w: 8, f: "0" },
+      { h: `${I.prevCol} (créés)`, w: 14, f: F0 }, { h: "Évolution", f: FEV }, { h: "Rang précédent", w: 10, f: "0" }, { h: "Variation de rang", w: 11, f: FRG }];
+    if (R.hasClp) colsC.push({ h: "Clôturés par lui", w: 12, f: F0 });
+    bandeau(wc, colsC.length, "Par chargé d'assistance · " + I.per, sous);
+    const dataC = S.rows.map(o => { const a = [o.lab, o.n, o.clo, o.ref, o.rem, o.enc, o.ann, o.n ? o.tR : null, o.n ? o.tC : null, o.part, o.rang, PT ? o.pn : null, o.ev, o.prang, o.rang && o.prang ? o.prang - o.rang : null]; if (R.hasClp) a.push(o.clp); return a; });
+    const n1 = S.rows.length, a1 = 6, b1 = 5 + n1, t1 = b1 + 1, Lc = i => wc.getColumn(i + 1).letter;
+    const pnT = S.rows.reduce((s2, o) => s2 + o.pn, 0);
+    const totC = ["Total", SUM(Lc(1), a1, b1, T.n), SUM(Lc(2), a1, b1, T.clo), SUM(Lc(3), a1, b1, T.ref), SUM(Lc(4), a1, b1, T.rem), SUM(Lc(5), a1, b1, T.enc), SUM(Lc(6), a1, b1, T.ann),
+      DIV(`D${t1}`, `B${t1}`, S.moyR), DIV(`C${t1}`, `B${t1}`, S.moyC), SUM(Lc(9), a1, b1, S.rows.reduce((s2, o) => s2 + o.part, 0)), null,
+      PT ? SUM(Lc(11), a1, b1, pnT) : null, PT ? DIV(`(B${t1}-L${t1})`, `L${t1}`, evo(T.n, pnT) || 0) : null, null, null];
+    if (R.hasClp) totC.push(SUM(Lc(15), a1, b1, S.rows.reduce((s2, o) => s2 + o.clp, 0)));
+    tableau(wc, colsC, dataC, totC);
+    if (n1) {
+      wc.addConditionalFormatting({ ref: `B${a1}:B${b1}`, rules: [{ type: "dataBar", priority: 1, minLength: 0, maxLength: 100, gradient: false, cfvo: [{ type: "num", value: 0 }, { type: "max" }], color: { argb: ARGB(K.o) } }] });
+      wc.addConditionalFormatting({ ref: `H${a1}:H${b1}`, rules: [{ type: "colorScale", priority: 2, cfvo: [{ type: "min" }, { type: "percentile", value: 50 }, { type: "max" }], color: [{ argb: "FF63BE7B" }, { argb: "FFFFEB84" }, { argb: "FFF8696B" }] }] });
+      wc.addConditionalFormatting({ ref: `M${a1}:M${b1}`, rules: [{ type: "cellIs", operator: "lessThan", formulae: [0], priority: 3, style: { font: { color: { argb: ARGB(K.bad) }, bold: true } } }, { type: "cellIs", operator: "greaterThan", formulae: [0], priority: 4, style: { font: { color: { argb: ARGB(K.ok) }, bold: true } } }] });
+    }
+
+    /* --- Par compagnie --- */
+    const wq = wb.addWorksheet("Par compagnie");
+    const colsQ = [{ h: "Compagnie", w: 22, t: 1 }, { h: "Dossiers", w: 13, f: F0 }, { h: "Clôturés", f: F0 }, { h: "Refusés", f: F0 }, { h: "Remboursés", f: F0 }, { h: "En cours", f: F0 }, { h: "Annulés / autres", f: F0 }, { h: "Taux de refus", f: FP }, { h: "Taux de clôture", f: FP }, { h: "Part du volume", f: FP }];
+    bandeau(wq, colsQ.length, "Par compagnie d'assurance · " + I.per, sous);
+    const n2 = R.cieL.length, b2 = 5 + n2, t2 = b2 + 1, Lq = i => wq.getColumn(i + 1).letter;
+    tableau(wq, colsQ, R.cieL.map(o => [o.lab, o.n, o.clo, o.ref, o.rem, o.enc, o.ann, ratio(o.ref, o.n), ratio(o.clo, o.n), ratio(o.n, T.n)]),
+      ["Total", SUM(Lq(1), 6, b2, T.n), SUM(Lq(2), 6, b2, T.clo), SUM(Lq(3), 6, b2, T.ref), SUM(Lq(4), 6, b2, T.rem), SUM(Lq(5), 6, b2, T.enc), SUM(Lq(6), 6, b2, T.ann), DIV(`D${t2}`, `B${t2}`, S.moyR), DIV(`C${t2}`, `B${t2}`, S.moyC), SUM(Lq(9), 6, b2, n2 ? 1 : 0)]);
+    if (n2) {
+      wq.addConditionalFormatting({ ref: `B6:B${b2}`, rules: [{ type: "dataBar", priority: 1, minLength: 0, maxLength: 100, gradient: false, cfvo: [{ type: "num", value: 0 }, { type: "max" }], color: { argb: ARGB(K.o) } }] });
+      wq.addConditionalFormatting({ ref: `H6:H${b2}`, rules: [{ type: "colorScale", priority: 2, cfvo: [{ type: "min" }, { type: "percentile", value: 50 }, { type: "max" }], color: [{ argb: "FF63BE7B" }, { argb: "FFFFEB84" }, { argb: "FFF8696B" }] }] });
+    }
+
+    /* --- Par prestataire (prestataire × compagnie) --- */
+    const wp = wb.addWorksheet("Par prestataire");
+    const colsP = [{ h: "Prestataire", w: 36, t: 1 }, ...R.prCies.map(c => ({ h: c, w: 11, f: F0 })), { h: "Total", w: 11, f: F0 }, { h: "Part du volume", w: 11, f: FP }, { h: "Rang", w: 8, f: "0" }];
+    bandeau(wp, colsP.length, "Par prestataire · " + I.per, sous + (R.nSansPr ? ` · ${fmt(R.nSansPr)} dossier(s) sans prestataire non repris` : ""));
+    const n3 = R.prL.length, b3 = 5 + n3, Lp = i => wp.getColumn(i + 1).letter, tp = R.prL.reduce((s, p) => s + p.n, 0);
+    let pv = null, rk = 0;
+    tableau(wp, colsP, R.prL.map((p, i) => { if (p.n !== pv) { rk = i + 1; pv = p.n; } return [p.lab, ...R.prCies.map(c => p.c[c] || 0), p.n, ratio(p.n, T.n), rk]; }),
+      [`Total · ${fmt(n3)} ${pl(n3, "prestataire")}`, ...R.prCies.map((c, i) => SUM(Lp(1 + i), 6, b3, R.prL.reduce((s, p) => s + (p.c[c] || 0), 0))), SUM(Lp(1 + R.prCies.length), 6, b3, tp), SUM(Lp(2 + R.prCies.length), 6, b3, ratio(tp, T.n)), null]);
+    if (n3) wp.addConditionalFormatting({ ref: `${Lp(1 + R.prCies.length)}6:${Lp(1 + R.prCies.length)}${b3}`, rules: [{ type: "dataBar", priority: 1, minLength: 0, maxLength: 100, gradient: false, cfvo: [{ type: "num", value: 0 }, { type: "max" }], color: { argb: ARGB(K.o) } }] });
+    return wb;
+  }
+  window.ACT360 = { contexte, lecture, rapportHtml, classeur, stats, infos, state: A };
+
   const sw = window.switchTab;
   window.switchTab = switchTab = function (t) {
     const sec = document.getElementById("tab-act");
