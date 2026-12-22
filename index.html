@@ -1946,7 +1946,7 @@ async function compareDossiers(res) {
       const stChg = sA && sB ? sA !== sB : (A.s !== B.s && !(A.s === "x" && B.s === "x"));
       const stNormal = sA === "En cours" && sB === "Clôturé";
       // En cours → Informatif ou Refus sans montant en DA : pas un écart
-      const stSansMt = sA === "En cours" && /^(informatif|refus)/i.test(sB || "") && !(B.m > 0) && !(A.m > 0);
+      const stSansMt = stSansMontant(sA, sB) && !(B.m > 0) && !(A.m > 0);
       const stEcart = stChg && !stNormal && !stSansMt && !(!sA && A.s === "x" && B.s === "x");
       // montant : écart seulement si un montant était déjà renseigné et qu'il change
       const mtEcart = A.m > 0 && B.m !== A.m;
@@ -2164,6 +2164,9 @@ state.ecVal = {};
 const VAL = { ok: "Validé", rev: "À revoir" };
 const valKey = x => `${x.prod}_${x.imp}`;
 let VM_CUR = null;
+/** Changements de statut qui ne sont pas des écarts quand le dossier n'a aucun montant en DA. */
+const ST_SANS_MT = [["en cours", "informatif"], ["en cours", "refus"], ["rembours", "informatif"], ["informatif", "annul"], ["annul", "informatif"]];
+const stSansMontant = (a, b) => { const A = norm(a || ""), B = norm(b || ""); return ST_SANS_MT.some(([x, y]) => A.startsWith(norm(x)) && B.startsWith(norm(y))); };
 const valOf = x => state.ecVal[valKey(x)]?.d?.[x.id] || x.auto || (VM_CUR && x.prod === "a" && +x.nm > 0 && !String(x.type).includes("Prestataire") && montantValide(VM_CUR, x.id, x.nm, x.np) ? { st: "ok", qui: "Montant déjà validé", t: "", note: `montant ${fmt(+x.nm)} DA déjà validé pour ce dossier` } : null);
 /** Montants déjà validés par dossier (écart validé ou prix retenu) : un montant validé n'est plus jamais resignalé tant qu'il ne change pas. */
 function valMontants() {
@@ -2269,7 +2272,7 @@ function ecartRowsCalc() {
     L.forEach((x, i) => { if (!x.type.includes("À vérifier")) return; const later = L.slice(i + 1).find(z => z.nm != null && z.nm !== x.nm && !mtSus(z.nm, "p"));
       if (later) { x.auto = { st: "ok", qui: "Correction détectée", t: later.date, note: `montant corrigé à ${fmt(later.nm)} DA dans « ${later.fichier || "l'extraction suivante"} »` }; later.corr = x; if (!later.type.includes("Montant corrigé")) later.type = "Montant corrigé (était " + fmt(x.nm) + " DA) + " + later.type; } }); }
   // règles d'affichage : En cours → Informatif / Refus sans montant n'est pas un écart ; un montant validé une fois vaut pour tous les imports
-  const keep = out.filter(x => !(x.prod === "a" && x.st0 === "En cours" && /^(informatif|refus)/i.test(String(x.statut || "")) && !(+x.nm > 0) && !(+x.am > 0) && !String(x.type).includes("Prestataire")));
+  const keep = out.filter(x => !(x.prod === "a" && stSansMontant(x.st0, x.statut) && !(+x.nm > 0) && !(+x.am > 0) && !String(x.type).includes("Prestataire")));
   return keep.sort((a, b) => b.imp.localeCompare(a.imp) || a.id.localeCompare(b.id));
 }
 const ecFB = { prod: "b", type: "all", imp: "all", q: "", val: "todo", lim: 1000 };
