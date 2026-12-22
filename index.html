@@ -1930,6 +1930,7 @@ async function compareDossiers(res) {
     for (const k of res.months) for (let s = 0; s < NSHARD; s++) { const d = imp.shards[`${k}_${s}`]; if (d) for (const [id, v] of Object.entries(d.d || {})) exist.set(id, v); }
     let nNew = 0, nSame = 0, nNorm = 0, nMaj = 0, nDeja = 0, nPxOk = 0, nPxKo = 0, nPxNew = 0; const pxFixed = [];
     // écarts déjà validés lors d'un import précédent (même dossier, même résultat) : ils ne sont plus ressortis
+    const VALM = valMontants();
     const deja = new Set(); (state.jAssist || []).forEach(j => { const V = state.ecVal["a_" + j.id]?.d || {}; (j.ecarts || []).forEach(r => { if (V[r[0]]?.st === "ok") deja.add([r[0], r[2], r[5], r[6]].join("|")); }); });
     const statuts = [], ecarts = [], apply = new Set(), newIds = new Set();
     for (const [id, r] of res.recs) {
@@ -1944,16 +1945,22 @@ async function compareDossiers(res) {
       // statut : tout changement est un écart, sauf « En cours → Clôturé » (cycle normal)
       const stChg = sA && sB ? sA !== sB : (A.s !== B.s && !(A.s === "x" && B.s === "x"));
       const stNormal = sA === "En cours" && sB === "Clôturé";
-      const stEcart = stChg && !stNormal && !(!sA && A.s === "x" && B.s === "x");
+      // En cours → Informatif ou Refus sans montant en DA : pas un écart
+      const stSansMt = sA === "En cours" && /^(informatif|refus)/i.test(sB || "") && !(B.m > 0) && !(A.m > 0);
+      const stEcart = stChg && !stNormal && !stSansMt && !(!sA && A.s === "x" && B.s === "x");
       // montant : écart seulement si un montant était déjà renseigné et qu'il change
       const mtEcart = A.m > 0 && B.m !== A.m;
       // prestataire : tout changement est un écart, quel que soit le statut
       const prEcart = !!(A.pr && B.pr && prKey(A.pr) !== prKey(B.pr));
       let svB = B.m !== A.m ? mtSus(B.m, B.s) : "";
+      // En cours → Clôturé, même prestataire : signalé seulement si le barème n'est pas respecté (ou si le montant change)
+      if (stNormal && !prEcart && !svB && B.m > 0 && B.m !== A.m && baremeOk(B) === false) { const c = kmCheck(B); svB = `Hors barème (attendu ${fmt(c.calc)} DA)`; }
+      // montant déjà validé : plus jamais resignalé tant qu'il ne change pas (le prestataire reste contrôlé)
+      const dejaVal = !prEcart && B.m > 0 && montantValide(VALM, id, B.m, B.pr || A.pr);
       if (PX) { if (Math.abs(B.m - +PX.p) <= 1) { nPxOk++; if (Math.abs(A.m - +PX.p) > 1) pxFixed.push(id); } else { nPxKo++; if (B.m !== A.m) { nPxNew++; svB = (svB ? svB + " + " : "") + `Différent du prix validé (${fmt(PX.p)} DA)`; } } }
       apply.add(id);
       if (stChg) statuts.push([id, sA || "—", sB || "—", A.m, B.m, B.pr || A.pr, dt]);
-      if ((stEcart || mtEcart || prEcart || svB) && deja.has([id, sB || "—", B.pr || A.pr, B.m].join("|"))) { nDeja++; }
+      if ((stEcart || mtEcart || prEcart || svB) && (dejaVal || deja.has([id, sB || "—", B.pr || A.pr, B.m].join("|")))) { nDeja++; }
       else if (stEcart || mtEcart || prEcart || svB) {
         const types = [stEcart && "Statut modifié", mtEcart && "Montant modifié", prEcart && "Prestataire modifié", svB].filter(Boolean).join(" + ");
         const clo = r.clp || (sB === "Clôturé" && r.mp ? r.mp + " (dernière mise à jour)" : "");
@@ -2156,7 +2163,18 @@ const ecF = { prod: "a", type: "all", imp: "all", q: "", val: "todo", lim: 1000 
 state.ecVal = {};
 const VAL = { ok: "Validé", rev: "À revoir" };
 const valKey = x => `${x.prod}_${x.imp}`;
-const valOf = x => state.ecVal[valKey(x)]?.d?.[x.id] || x.auto || null;
+let VM_CUR = null;
+const valOf = x => state.ecVal[valKey(x)]?.d?.[x.id] || x.auto || (VM_CUR && x.prod === "a" && +x.nm > 0 && !String(x.type).includes("Prestataire") && montantValide(VM_CUR, x.id, x.nm, x.np) ? { st: "ok", qui: "Montant déjà validé", t: "", note: `montant ${fmt(+x.nm)} DA déjà validé pour ce dossier` } : null);
+/** Montants déjà validés par dossier (écart validé ou prix retenu) : un montant validé n'est plus jamais resignalé tant qu'il ne change pas. */
+function valMontants() {
+  const M = new Map(), add = (id, m, pr) => { if (m == null || m === "" || isNaN(+m)) return; const L = M.get(id) || []; L.push({ m: +m, pr: pr || "" }); M.set(id, L); };
+  (state.jAssist || []).forEach(j => { const V = state.ecVal["a_" + j.id]?.d || {}; (j.ecarts || []).forEach(r => { if (V[r[0]]?.st === "ok") add(r[0], r[6], r[5]); }); });
+  Object.entries(state.ecVal || {}).forEach(([k, doc]) => { if (!/^prix_/.test(k)) return; Object.entries(doc?.d || {}).forEach(([id, P]) => { if (P && P.p != null) add(id, P.p, P.pr); }); });
+  return M;
+}
+const montantValide = (M, id, m, pr) => (M.get(id) || []).some(v => Math.abs(v.m - +m) <= 1 && (!v.pr || !pr || prKey(v.pr) === prKey(pr)));
+/** Barème respecté pour un dossier clôturé (léger avec km) ; null quand le barème ne s'applique pas (lourd, sans km, sans date…). */
+function baremeOk(x) { try { if (x.a === "lourd") return null; const c = kmCheck(x); if (!c || !c.st) return null; if (["ok", "nego", "p3", "annul"].includes(c.st)) return true; if (["sur", "sous", "saisie"].includes(c.st)) return false; return null; } catch (e) { return null; } }
 async function setVal(rows, st, note) {
   const g = new Map(); rows.forEach(x => { const k = valKey(x); if (!g.has(k)) g.set(k, []); g.get(k).push(x); });
   const now = new Date().toISOString();
@@ -2250,11 +2268,14 @@ function ecartRowsCalc() {
   for (const L of byId.values()) { if (L.length < 2) continue; L.sort((a, b) => a.imp.localeCompare(b.imp));
     L.forEach((x, i) => { if (!x.type.includes("À vérifier")) return; const later = L.slice(i + 1).find(z => z.nm != null && z.nm !== x.nm && !mtSus(z.nm, "p"));
       if (later) { x.auto = { st: "ok", qui: "Correction détectée", t: later.date, note: `montant corrigé à ${fmt(later.nm)} DA dans « ${later.fichier || "l'extraction suivante"} »` }; later.corr = x; if (!later.type.includes("Montant corrigé")) later.type = "Montant corrigé (était " + fmt(x.nm) + " DA) + " + later.type; } }); }
-  return out.sort((a, b) => b.imp.localeCompare(a.imp) || a.id.localeCompare(b.id));
+  // règles d'affichage : En cours → Informatif / Refus sans montant n'est pas un écart ; un montant validé une fois vaut pour tous les imports
+  const keep = out.filter(x => !(x.prod === "a" && x.st0 === "En cours" && /^(informatif|refus)/i.test(String(x.statut || "")) && !(+x.nm > 0) && !(+x.am > 0) && !String(x.type).includes("Prestataire")));
+  return keep.sort((a, b) => b.imp.localeCompare(a.imp) || a.id.localeCompare(b.id));
 }
 const ecFB = { prod: "b", type: "all", imp: "all", q: "", val: "todo", lim: 1000 };
 /** Écarts à l'import : onglet « Écarts » (assistance routière) et onglet « Écarts BDG » (bris de glace), chacun avec ses filtres. */
 function renderEcarts(scope) {
+  VM_CUR = valMontants();
   const ALL = ecartRows();
   { const nA = ALL.filter(x => x.prod === "a" && (!valOf(x) || valOf(x).st === "rev")).length, nB = ALL.filter(x => x.prod === "b" && (!valOf(x) || valOf(x).st === "rev")).length;
     const a = $("#nEcart"); if (a) a.textContent = nA || ""; const b = $("#nEcartB"); if (b) b.textContent = nB || ""; }
