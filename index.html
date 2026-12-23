@@ -4160,6 +4160,7 @@ async function renderKm() {
         ["ok", "Conformes", cnt.ok || 0, KM_ST.ok[1], ctl.length ? aPct(cnt.ok || 0, ctl.length) + " des dossiers contrôlés" : ""],
         ["annul", "Annulations", cnt.annul || 0, KM_ST.annul[1], "déplacement sans suite ou 1 500 DA : barème non applicable"]]
         .map(([k, l, n, c, s]) => `<div class="ak bwck" data-kst="${k}" data-tog="1" aria-pressed="${km.st === k}" style="border-top-color:${c}"><span>${l} ›</span><b style="color:${c}">${fmt(n)}</b><small>${s}</small></div>`).join("")}
+      ${(() => { try { VM_CUR = valMontants(); const T = ecartRows().filter(x => ecTardJours(x) != null), Tm = T.filter(x => x.mk === km.month), todo = Tm.filter(x => !valOf(x)), tAll = T.filter(x => !valOf(x)).length; return `<div class="ak bwck" id="kmTard" style="border-top-color:#C2410C" title="Ouvrir la liste des modifications tardives"><span>Modifications tardives ›</span><b style="color:#C2410C">${fmt(todo.length)}</b><small>montant changé 30 j ou plus après la date du dossier · ${fmt(Tm.length)} ce mois${tAll !== todo.length ? ` · ${fmt(tAll)} à traiter tous mois` : ""}</small></div>`; } catch (e) { return ""; } })()}
     </div>
     <div class="card"><div class="tblhead"><h2>${km.st === "anom" ? `Anomalies de montant${nTodo + nRev ? ` : ${fmt(nTodo + nRev)} à traiter` : ""}` : km.st === "all" ? "Tous les dossiers" : km.st === "nonresp" ? "Non-respect du barème" : KM_ST[km.st][0]}</h2>${km.st === "p3" ? `<span class="muted">immatriculations à vérifier</span>` : ""}<span class="muted">${fmt(rows.length)} dossiers</span>
       <span class="seg" id="kmVal">${[["todo", `À traiter (${fmt(nTodo)})`], ["rev", `À revoir (${fmt(nRev)})`], ["ok", `Validés (${fmt(nOk)})`], ["all", "Tous"]].map(([k, l]) => `<button data-k="${k}" aria-pressed="${km.val === k}">${l}</button>`).join("")}</span>
@@ -4177,6 +4178,7 @@ async function renderKm() {
   $("#kmMonth").onchange = e => { km.month = e.target.value; km.sel.clear(); renderKm(); };
   $("#kmCie").onchange = e => { km.cie = e.target.value; renderKm(); };
   $("#kmQ").oninput = e => { km.q = e.target.value; clearTimeout(km.t); km.t = setTimeout(() => { renderKm().then(() => { const i = $("#kmQ"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }); }, 300); };
+  { const t = el.querySelector("#kmTard"); if (t) t.onclick = e => { e.preventDefault(); ecF0.tard = true; ecF0.val = "todo"; ecF0.imp = "all"; kmMode("imp"); try { renderEcarts("a"); } catch (er) { } }; }
   el.querySelectorAll("[data-kst]").forEach(b => b.onclick = e => { e.preventDefault(); km.st = b.dataset.tog && km.st === b.dataset.kst ? "anom" : b.dataset.kst; if (km.st === "haut") km.val = "all"; renderKm(); });
   el.querySelectorAll("#kmVal button").forEach(b => b.onclick = () => { km.val = b.dataset.k; renderKm(); });
   el.querySelectorAll("#kmSens button").forEach(b => b.onclick = () => { km.sens = b.dataset.k; km.sel.clear(); renderKm(); });
