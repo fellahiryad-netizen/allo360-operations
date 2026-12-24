@@ -9591,5 +9591,192 @@ tr.fv-bad td:first-child{box-shadow:inset 3px 0 #C62828}
 })();
 
 </script>
+<script id="prodexp360">
+/* ================= Allo360 · export de la production par compagnie et consolidé global (administrateur) ================= */
+(function () {
+  const CDN = "https://cdnjs.cloudflare.com/ajax/libs/";
+  const V = "#2E1A47", V2 = "#5B3A8C", O = "#F39200", SOFT = "#F1ECF6", LINE = "#D9D0E3", MUT = "#6B6178";
+  const MN = ["Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre"];
+  const MC = ["Janv", "Févr", "Mars", "Avr", "Mai", "Juin", "Juil", "Août", "Sept", "Oct", "Nov", "Déc"];
+  const FAMS = [["A", "Assistance"], ["B", "Bris de glace"], ["H", "Home assistance"]];
+  const h = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const isAdm = () => state && state.role === "admin";
+  function loadJs(src, ok) { return ok() ? Promise.resolve() : new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error("Bibliothèque indisponible (connexion Internet ?)")); document.head.appendChild(s); }); }
+  const opt = { year: null, m1: 1, m2: 12, fams: ["A", "B", "H"], cies: null, glob: true, parC: true, det: true };
+
+  function rowsFor(o) {
+    return prodRows().filter(r => r.ym.startsWith(o.year) && +r.ym.slice(5) >= o.m1 && +r.ym.slice(5) <= o.m2 && o.fams.includes(r.fam) && o.cies.includes(r.cie));
+  }
+
+  function openDlg() {
+    const all = prodRows(); if (!all.length) { toast("Aucune production importée."); return; }
+    const years = [...new Set(all.map(r => r.ym.slice(0, 4)))].sort();
+    if (!opt.year || !years.includes(opt.year)) opt.year = (typeof pf !== "undefined" && pf.year && years.includes(pf.year)) ? pf.year : years[years.length - 1];
+    const cies = [...new Set(all.map(r => r.cie))].sort();
+    if (!opt.cies) opt.cies = cies.slice(); else opt.cies = opt.cies.filter(c => cies.includes(c));
+    const monthsOf = y => [...new Set(all.filter(r => r.ym.startsWith(y)).map(r => +r.ym.slice(5)))].sort((a, b) => a - b);
+    let d = document.getElementById("dlgPx");
+    if (!d) { d = document.createElement("dialog"); d.id = "dlgPx"; document.body.appendChild(d); }
+    const draw = () => {
+      const ms = monthsOf(opt.year); if (ms.length) { if (!ms.includes(opt.m1) && opt.m1 < ms[0]) opt.m1 = ms[0]; if (opt.m2 > ms[ms.length - 1]) opt.m2 = ms[ms.length - 1]; if (opt.m1 > opt.m2) opt.m1 = ms[0]; }
+      const n = rowsFor(opt).length;
+      d.innerHTML = `<div class="dlg"><header><h2>Exporter la production</h2></header><div class="body">
+        <p class="muted" style="margin:0 0 12px">Classeur Excel mis en forme : consolidé de toutes les compagnies, une feuille par compagnie, et le détail des lignes.</p>
+        <div class="bar" style="padding:0;margin-bottom:10px"><label class="fld">Année <select id="pxY">${years.map(y => `<option ${y === opt.year ? "selected" : ""}>${y}</option>`).join("")}</select></label>
+        <label class="fld">du <select id="pxM1">${MN.map((m, i) => `<option value="${i + 1}" ${i + 1 === opt.m1 ? "selected" : ""} ${ms.includes(i + 1) ? "" : "disabled"}>${m}</option>`).join("")}</select></label>
+        <label class="fld">au <select id="pxM2">${MN.map((m, i) => `<option value="${i + 1}" ${i + 1 === opt.m2 ? "selected" : ""} ${ms.includes(i + 1) ? "" : "disabled"}>${m}</option>`).join("")}</select></label></div>
+        <div style="margin-bottom:10px"><b>Compagnies</b> <button class="btn sm" id="pxAll" type="button">Toutes</button><div style="display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:6px">${cies.map(c => `<label class="fld" style="gap:5px"><input type="checkbox" data-c="${h(c)}" ${opt.cies.includes(c) ? "checked" : ""}>${h(c)}</label>`).join("")}</div></div>
+        <div style="margin-bottom:10px"><b>Familles</b><div style="display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:6px">${FAMS.map(([k, l]) => `<label class="fld" style="gap:5px"><input type="checkbox" data-f="${k}" ${opt.fams.includes(k) ? "checked" : ""}>${l}</label>`).join("")}</div></div>
+        <div><b>Contenu du classeur</b><div style="display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:6px">
+          <label class="fld" style="gap:5px"><input type="checkbox" id="pxG" ${opt.glob ? "checked" : ""}>Consolidé global</label>
+          <label class="fld" style="gap:5px"><input type="checkbox" id="pxC" ${opt.parC ? "checked" : ""}>Une feuille par compagnie</label>
+          <label class="fld" style="gap:5px"><input type="checkbox" id="pxD" ${opt.det ? "checked" : ""}>Détail des lignes</label></div></div>
+        <p style="margin:12px 0 0"><b>${fmt(n)}</b> lignes de production retenues.</p><p id="pxErr" style="color:var(--crit);margin:6px 0 0"></p>
+      </div><footer><button class="btn" id="pxNo" type="button">Fermer</button><button class="btn pri" id="pxGo" type="button" ${n && opt.cies.length && (opt.glob || opt.parC || opt.det) ? "" : "disabled"}>Télécharger le classeur</button></footer></div>`;
+      d.querySelector("#pxY").onchange = e => { opt.year = e.target.value; const m = monthsOf(opt.year); opt.m1 = m[0] || 1; opt.m2 = m[m.length - 1] || 12; draw(); };
+      d.querySelector("#pxM1").onchange = e => { opt.m1 = +e.target.value; if (opt.m2 < opt.m1) opt.m2 = opt.m1; draw(); };
+      d.querySelector("#pxM2").onchange = e => { opt.m2 = +e.target.value; if (opt.m1 > opt.m2) opt.m1 = opt.m2; draw(); };
+      d.querySelector("#pxAll").onclick = () => { opt.cies = cies.slice(); draw(); };
+      d.querySelectorAll("[data-c]").forEach(x => x.onchange = () => { opt.cies = [...d.querySelectorAll("[data-c]:checked")].map(y => y.dataset.c); draw(); });
+      d.querySelectorAll("[data-f]").forEach(x => x.onchange = () => { opt.fams = [...d.querySelectorAll("[data-f]:checked")].map(y => y.dataset.f); draw(); });
+      d.querySelector("#pxG").onchange = e => { opt.glob = e.target.checked; draw(); };
+      d.querySelector("#pxC").onchange = e => { opt.parC = e.target.checked; draw(); };
+      d.querySelector("#pxD").onchange = e => { opt.det = e.target.checked; draw(); };
+      d.querySelector("#pxNo").onclick = () => d.close();
+      d.querySelector("#pxGo").onclick = async () => {
+        const b = d.querySelector("#pxGo"); b.disabled = true; b.textContent = "Préparation…";
+        try { await build(opt); d.close(); } catch (e) { console.warn(e); d.querySelector("#pxErr").textContent = e.message || String(e); b.disabled = false; b.textContent = "Réessayer"; }
+      };
+    };
+    draw(); d.showModal();
+  }
+
+  async function build(o) {
+    await loadJs(CDN + "exceljs/4.4.0/exceljs.min.js", () => window.ExcelJS);
+    const E = window.ExcelJS, rows = rowsFor(o);
+    if (!rows.length) throw new Error("Aucune ligne pour cette sélection.");
+    const months = [...new Set(rows.map(r => +r.ym.slice(5)))].sort((a, b) => a - b);
+    const cies = o.cies.filter(c => rows.some(r => r.cie === c));
+    const per = o.m1 === o.m2 ? `${MN[o.m1 - 1]} ${o.year}` : `${MN[o.m1 - 1]} à ${MN[o.m2 - 1]} ${o.year}`;
+    const famTxt = o.fams.length === 3 ? "toutes familles" : FAMS.filter(f => o.fams.includes(f[0])).map(f => f[1]).join(", ");
+    const hon = r => +honOf(r) || 0;
+    const wb = new E.Workbook(); wb.creator = "FELLAHI Riad"; wb.lastModifiedBy = "FELLAHI Riad"; wb.company = "Allo Assistance"; wb.title = "Production " + per; wb.created = new Date();
+    const A = c => "FF" + c.replace("#", "").toUpperCase();
+    const fill = c => ({ type: "pattern", pattern: "solid", fgColor: { argb: A(c) } });
+    const thin = { style: "thin", color: { argb: A(LINE) } }, box = { top: thin, left: thin, bottom: thin, right: thin };
+    const F_DA = '#,##0.00', F_N = '#,##0', F_P = '0.0%';
+    const logo = (document.querySelector("header .logo") || {}).src || "";
+    const logoId = /^data:image\/png;base64,/.test(logo) ? wb.addImage({ base64: logo, extension: "png" }) : null;
+    const used = new Set();
+    const sheetName = s => { let b = String(s).replace(/[\[\]:*?\/\\]/g, " ").trim().slice(0, 31) || "Feuille", n = b, i = 2; while (used.has(n.toLowerCase())) n = b.slice(0, 28) + " " + i++; used.add(n.toLowerCase()); return n; };
+    const NC = Math.max(8, months.length + 2);
+    function newSheet(name, title, sub) {
+      const ws = wb.addWorksheet(sheetName(name), { views: [{ showGridLines: false }], pageSetup: { orientation: "landscape", paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0, margins: { left: .3, right: .3, top: .4, bottom: .4, header: .2, footer: .2 } } });
+      ws.columns = Array.from({ length: NC }, (_, i) => ({ width: i === 0 ? 30 : 15 }));
+      ws.getRow(1).height = 8; ws.getRow(2).height = 34; ws.getRow(3).height = 20;
+      for (let c = 1; c <= NC; c++) ws.getCell(1, c).fill = fill(c <= NC / 2 ? V : c < NC ? V2 : O);
+      if (logoId != null) ws.addImage(logoId, { tl: { col: 0.1, row: 1.1 }, ext: { width: 92, height: 50 } });
+      const tc = logoId != null ? 2 : 1;
+      ws.mergeCells(2, tc, 2, NC - 2); const t = ws.getCell(2, tc); t.value = title; t.font = { size: 20, bold: true, color: { argb: A(V) } }; t.alignment = { vertical: "middle" };
+      ws.mergeCells(3, tc, 3, NC - 2); const s = ws.getCell(3, tc); s.value = sub; s.font = { size: 10, bold: true, color: { argb: A(MUT) } };
+      ws.mergeCells(2, NC - 1, 2, NC); const m = ws.getCell(2, NC - 1); m.value = "Allo Assistance"; m.font = { size: 10, bold: true }; m.alignment = { horizontal: "right", vertical: "bottom" };
+      ws.mergeCells(3, NC - 1, 3, NC); const dd = ws.getCell(3, NC - 1); dd.value = "Édité le " + new Date().toLocaleDateString("fr-FR", { timeZone: "Africa/Algiers" }); dd.font = { size: 9, color: { argb: A(MUT) } }; dd.alignment = { horizontal: "right" };
+      return ws;
+    }
+    // tableau : cols [{l, n, f}], lignes [{v:[...], k:"cie"|"tot"|"", ind}]
+    function table(ws, r, title, cols, lines) {
+      const t = ws.getCell(r, 1); t.value = title; t.font = { size: 12, bold: true, color: { argb: A(V) } };
+      cols.forEach((k, i) => { const x = ws.getCell(r + 1, 1 + i); x.value = k.l; x.font = { bold: true, size: 9.5, color: { argb: "FFFFFFFF" } }; x.fill = fill(V); x.alignment = { horizontal: k.n ? "right" : "left", vertical: "middle", wrapText: true }; x.border = box; });
+      ws.getRow(r + 1).height = 22;
+      lines.forEach((L, j) => {
+        cols.forEach((k, i) => {
+          const x = ws.getCell(r + 2 + j, 1 + i), v = L.v[i]; x.value = v == null || v === "" ? null : v; x.border = box;
+          if (k.f && typeof v === "number") x.numFmt = k.f;
+          x.alignment = { horizontal: k.n ? "right" : "left", indent: i === 0 && L.ind ? 2 : 0 };
+          x.font = { size: 10, bold: L.k === "cie" || L.k === "tot" || (i === 0 && !L.ind) };
+          if (L.k === "cie") x.fill = fill(SOFT);
+          if (L.k === "tot") { x.fill = fill("#E6DCF0"); x.border = { ...box, top: { style: "medium", color: { argb: A(V) } } }; }
+        });
+      });
+      return r + 3 + lines.length;
+    }
+    const sum = (arr, f) => arr.reduce((s, r) => s + (f(r) || 0), 0);
+    const r2 = v => Math.round(v * 100) / 100;
+    const MEAS = [["Honoraires Allo HT (DA)", hon, F_DA], ["Primes (DA)", r => +r.prime || 0, F_DA], ["Véhicules / lignes", r => +r.veh || 0, F_N], ["Polices (somme mensuelle)", r => +r.pol || 0, F_N]];
+    const monthCols = first => [{ l: first }].concat(months.map(m => ({ l: MC[m - 1], n: 1 }))).concat([{ l: "Total", n: 1 }]);
+    const monthLine = (label, rs, f, k, ind, fm) => ({ v: [label].concat(months.map(m => { const v = sum(rs.filter(r => +r.ym.slice(5) === m), f); return fm === F_DA ? r2(v) : v; })).concat([fm === F_DA ? r2(sum(rs, f)) : sum(rs, f)]), k, ind });
+    const withFmt = (cols, fm) => cols.map((c, i) => i ? { ...c, f: fm } : c);
+    const succsOf = rs => [...new Set(rs.map(r => r.succ || "—"))].sort((a, b) => a.localeCompare(b, "fr"));
+
+    if (o.glob) {
+      const ws = newSheet("Consolidé global", `Production consolidée ${o.year}`, `${per.toUpperCase()} · ${cies.length} COMPAGNIE${cies.length > 1 ? "S" : ""} · ${famTxt.toUpperCase()}`);
+      const tH = sum(rows, hon);
+      let r = 5;
+      r = table(ws, r, "Synthèse par compagnie", [{ l: "Compagnie" }, { l: "Polices (somme mensuelle)", n: 1, f: F_N }, { l: "Véhicules / lignes", n: 1, f: F_N }, { l: "Primes (DA)", n: 1, f: F_DA }, { l: "Honoraires Allo HT (DA)", n: 1, f: F_DA }, { l: "Part des honoraires", n: 1, f: F_P }],
+        cies.map(c => { const rs = rows.filter(x => x.cie === c), hc = sum(rs, hon); return { v: [c, sum(rs, x => +x.pol || 0), sum(rs, x => +x.veh || 0), r2(sum(rs, x => +x.prime || 0)), r2(hc), tH ? hc / tH : 0] }; })
+          .concat([{ v: ["Total", sum(rows, x => +x.pol || 0), sum(rows, x => +x.veh || 0), r2(sum(rows, x => +x.prime || 0)), r2(tH), tH ? 1 : 0], k: "tot" }]));
+      for (const [lab, f, fm] of MEAS.slice(0, 3)) {
+        const lines = [];
+        for (const c of cies) {
+          const rs = rows.filter(x => x.cie === c); lines.push(monthLine(c, rs, f, "cie", false, fm));
+          const ss = succsOf(rs); if (ss.length > 1 || ss[0] !== "Direction automobile") ss.forEach(s => lines.push(monthLine(s, rs.filter(x => (x.succ || "—") === s), f, "", true, fm)));
+        }
+        lines.push(monthLine("Total", rows, f, "tot", false, fm));
+        r = table(ws, r, `${lab} par mois`, withFmt(monthCols("Compagnie / succursale"), fm), lines);
+      }
+      ws.views = [{ showGridLines: false }];
+    }
+
+    if (o.parC) for (const c of cies) {
+      const rs = rows.filter(x => x.cie === c), ss = succsOf(rs);
+      const ws = newSheet(c, `Production ${c}`, `${per.toUpperCase()} · ${famTxt.toUpperCase()}`);
+      let r = 5;
+      r = table(ws, r, "Chiffres clés", [{ l: "Indicateur" }, { l: "Valeur", n: 1 }], [
+        { v: ["Honoraires Allo HT (DA)", r2(sum(rs, hon))] }, { v: ["Primes (DA)", r2(sum(rs, x => +x.prime || 0))] },
+        { v: ["Véhicules / lignes", sum(rs, x => +x.veh || 0)] }, { v: ["Polices (somme mensuelle)", sum(rs, x => +x.pol || 0)] }, { v: ["Succursales", ss.length] }]);
+      [0, 1].forEach(i => ws.getCell(r - 6 + i, 2).numFmt = F_DA); [2, 3, 4].forEach(i => ws.getCell(r - 6 + i, 2).numFmt = F_N);
+      for (const [lab, f, fm] of MEAS.slice(0, 3)) {
+        const lines = ss.map(s => monthLine(s, rs.filter(x => (x.succ || "—") === s), f, "", false, fm));
+        lines.push(monthLine("Total " + c, rs, f, "tot", false, fm));
+        r = table(ws, r, `${lab} par succursale et par mois`, withFmt(monthCols("Succursale"), fm), lines);
+      }
+      const prods = [...new Set(rs.map(x => x.prod || "—"))];
+      const pl = prods.map(p => { const q = rs.filter(x => (x.prod || "—") === p); return { p, hon: sum(q, hon), prime: sum(q, x => +x.prime || 0), veh: sum(q, x => +x.veh || 0), pol: sum(q, x => +x.pol || 0) }; }).sort((a, b) => b.hon - a.hon);
+      const th = sum(rs, hon);
+      r = table(ws, r, "Par produit", [{ l: "Produit" }, { l: "Polices (somme mensuelle)", n: 1, f: F_N }, { l: "Véhicules / lignes", n: 1, f: F_N }, { l: "Primes (DA)", n: 1, f: F_DA }, { l: "Honoraires Allo HT (DA)", n: 1, f: F_DA }, { l: "Part", n: 1, f: F_P }],
+        pl.map(x => ({ v: [x.p, x.pol, x.veh, r2(x.prime), r2(x.hon), th ? x.hon / th : 0] })).concat([{ v: ["Total", sum(rs, x => +x.pol || 0), sum(rs, x => +x.veh || 0), r2(sum(rs, x => +x.prime || 0)), r2(th), th ? 1 : 0], k: "tot" }]));
+    }
+
+    if (o.det) {
+      const ws = wb.addWorksheet(sheetName("Détail des lignes"), { views: [{ state: "frozen", ySplit: 1, showGridLines: false }] });
+      const cols = [["Compagnie", 14], ["Mois", 10], ["Succursale", 26], ["Famille", 16], ["Produit", 24], ["Polices", 11, F_N], ["Véhicules", 11, F_N], ["Primes (DA)", 16, F_DA], ["Honoraires Allo HT (DA)", 20, F_DA]];
+      ws.columns = cols.map(([l, w]) => ({ header: l, width: w }));
+      ws.getRow(1).eachCell(x => { x.font = { bold: true, color: { argb: "FFFFFFFF" } }; x.fill = fill(V); x.border = box; });
+      rows.slice().sort((a, b) => a.cie.localeCompare(b.cie) || a.ym.localeCompare(b.ym) || String(a.succ).localeCompare(String(b.succ), "fr"))
+        .forEach(x => ws.addRow([x.cie, x.ym, x.succ || "", FAMS.find(f => f[0] === x.fam)?.[1] || x.fam || "", x.prod || "", +x.pol || 0, +x.veh || 0, r2(+x.prime || 0), r2(hon(x))]));
+      cols.forEach(([, , f], i) => { if (f) ws.getColumn(i + 1).numFmt = f; });
+      ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: cols.length } };
+    }
+
+    const buf = await wb.xlsx.writeBuffer();
+    const name = `Production_${cies.length === 1 ? cies[0].replace(/[^\w-]+/g, "_") + "_" : "consolidee_"}${o.year}_${String(o.m1).padStart(2, "0")}-${String(o.m2).padStart(2, "0")}.xlsx`;
+    if (!downloads) throw new Error("Téléchargement impossible dans cette vue.");
+    try { await downloads.save({ filename: name, data: new Blob([buf], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }) }); }
+    catch (e) { if (e?.code === "declined") return; throw e; }
+    try { logEvent("Export de production", `${cies.join(", ")} : ${per}`, `${fmt(rows.length)} lignes, ${famTxt}`, "*"); } catch (e) { }
+    toast("Classeur de production téléchargé.");
+  }
+
+  function addBtn() {
+    const bar = document.querySelector("#prodBody > .bar"); if (!bar) return;
+    let b = document.getElementById("prodExpAdm");
+    if (!isAdm()) { if (b) b.remove(); return; }
+    if (!b) { b = document.createElement("button"); b.className = "btn"; b.id = "prodExpAdm"; b.textContent = "Export consolidé"; b.title = "Classeur Excel : consolidé global et une feuille par compagnie (administrateur)"; const ref = document.getElementById("btnImpProd"); bar.insertBefore(b, ref || null); }
+    b.onclick = openDlg;
+  }
+  if (typeof renderProd === "function") { const bp = renderProd; renderProd = function () { const r = bp.apply(this, arguments); try { addBtn(); } catch (e) { console.warn(e); } return r; }; }
+  window.PRODEXP360 = { openDlg, build };
+})();
+</script>
 </body>
 </html>
