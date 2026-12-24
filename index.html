@@ -9600,7 +9600,7 @@ tr.fv-bad td:first-child{box-shadow:inset 3px 0 #C62828}
   const MC = ["Janv", "Févr", "Mars", "Avr", "Mai", "Juin", "Juil", "Août", "Sept", "Oct", "Nov", "Déc"];
   const FAMS = [["A", "Assistance"], ["B", "Bris de glace"], ["H", "Home assistance"]];
   const h = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const isAdm = () => state && state.role === "admin";
+  const isAdm = () => state && (state.role === "admin" || state.role === "dg");
   function loadJs(src, ok) { return ok() ? Promise.resolve() : new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error("Bibliothèque indisponible (connexion Internet ?)")); document.head.appendChild(s); }); }
   const opt = { year: null, m1: 1, m2: 12, fams: ["A", "B", "H"], cies: null, glob: true, parC: true, det: true };
 
@@ -9771,7 +9771,7 @@ tr.fv-bad td:first-child{box-shadow:inset 3px 0 #C62828}
     const bar = document.querySelector("#prodBody > .bar"); if (!bar) return;
     let b = document.getElementById("prodExpAdm");
     if (!isAdm()) { if (b) b.remove(); return; }
-    if (!b) { b = document.createElement("button"); b.className = "btn"; b.id = "prodExpAdm"; b.textContent = "Export consolidé"; b.title = "Classeur Excel : consolidé global et une feuille par compagnie (administrateur)"; const ref = document.getElementById("btnImpProd"); bar.insertBefore(b, ref || null); }
+    if (!b) { b = document.createElement("button"); b.className = "btn"; b.id = "prodExpAdm"; b.textContent = "Export consolidé"; b.title = "Classeur Excel : consolidé global et une feuille par compagnie (administrateur et directeur général)"; const ref = document.getElementById("btnImpProd"); bar.insertBefore(b, ref || null); }
     b.onclick = openDlg;
   }
   if (typeof renderProd === "function") { const bp = renderProd; renderProd = function () { const r = bp.apply(this, arguments); try { addBtn(); } catch (e) { console.warn(e); } return r; }; }
