@@ -9778,5 +9778,166 @@ tr.fv-bad td:first-child{box-shadow:inset 3px 0 #C62828}
   window.PRODEXP360 = { openDlg, build };
 })();
 </script>
+<script id="bak360">
+/* ================= Allo360 · sauvegarde complète et restauration (administrateur) =================
+   Sauvegarde : toutes les collections de la table docs + la liste des comptes, dans un fichier .json.gz.
+   Restauration : recharge ce fichier dans la base connectée (nouveau projet Supabase après un blocage). */
+(function () {
+  const B = { busy: false, msg: "", log: [], withBak: false, file: null, info: null, comptes: null };
+  const h = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const mo = o => (o / 1048576).toLocaleString("fr-FR", { maximumFractionDigits: 1 }) + " Mo";
+  const sb = () => (typeof SB !== "undefined" && SB) ? SB : null;
+  const isAdm = () => state && state.role === "admin";
+  const stamp = () => new Date().toLocaleString("sv-SE", { timeZone: "Africa/Algiers" }).replace(" ", "_").replace(/:/g, "-").slice(0, 16);
+  function step(t) { B.msg = t; render(); }
+
+  async function collections() {
+    const { data, error } = await sb().rpc("stats_plateforme"); if (error) throw error;
+    return (data.cols || []).map(c => ({ c: c.c, n: c.n, o: c.o }));
+  }
+  async function readColl(c, n) {
+    const out = []; const page = /^(prodpol|importbak|dossiers|dosnoms|bdg|doscp)$/.test(c) ? 20 : 200;
+    for (let from = 0; ; from += page) {
+      let r = null;
+      for (let t = 0; t < 4; t++) { r = await sb().from("docs").select("id,data,maj").eq("collection", c).order("id").range(from, from + page - 1); if (!r.error) break; await new Promise(x => setTimeout(x, 2000 * (t + 1))); }
+      if (r.error) throw new Error(`${c} : ${r.error.message}`);
+      out.push(...r.data); step(`Lecture de « ${c} » : ${fmt(out.length)} / ${fmt(n)}`);
+      if (r.data.length < page) break;
+    }
+    return out;
+  }
+  async function backup() {
+    if (B.busy) return; B.busy = true; B.log = [];
+    try {
+      step("Liste des collections…");
+      const cols = (await collections()).filter(x => B.withBak || x.c !== "importbak").sort((a, b) => a.c.localeCompare(b.c));
+      const parts = [], meta = { app: "Allo360 Opérations", format: 1, le: new Date().toISOString(), source: CONFIG.supabaseUrl, admin: CONFIG.ADMIN_EMAIL, collections: {} };
+      parts.push('{"collections":{');
+      let first = true, total = 0;
+      for (const x of cols) {
+        const rows = await readColl(x.c, x.n); total += rows.length; meta.collections[x.c] = rows.length;
+        parts.push((first ? "" : ",") + JSON.stringify(x.c) + ":["); first = false;
+        rows.forEach((r, i) => parts.push((i ? "," : "") + JSON.stringify([r.id, r.data, r.maj])));
+        parts.push("]"); B.log.push(`${x.c} : ${fmt(rows.length)} documents`);
+      }
+      step("Liste des comptes…");
+      const cp = await sb().from("comptes").select("*"); if (cp.error) throw cp.error;
+      meta.comptes = cp.data.length;
+      parts.push('},"comptes":' + JSON.stringify(cp.data) + ',"meta":' + JSON.stringify(meta) + "}");
+      step("Compression du fichier…");
+      let blob = new Blob(parts, { type: "application/json" }), name = `Allo360_sauvegarde_${stamp()}.json`;
+      if (typeof CompressionStream !== "undefined") { blob = await new Response(blob.stream().pipeThrough(new CompressionStream("gzip"))).blob(); name += ".gz"; }
+      await downloads.save({ filename: name, data: blob });
+      try { logEvent("Sauvegarde complète", name, `${fmt(total)} documents, ${cols.length} collections, ${fmt(meta.comptes)} comptes, ${mo(blob.size)}`, "*"); } catch (e) { }
+      B.msg = `✓ Sauvegarde téléchargée : ${name} (${mo(blob.size)}, ${fmt(total)} documents, ${fmt(meta.comptes)} comptes).`;
+    } catch (e) { console.warn(e); B.msg = "⚠ Sauvegarde interrompue : " + (e.message || e); }
+    B.busy = false; render();
+  }
+
+  async function readFile(f) {
+    let s = f.stream(); if (/\.gz$/i.test(f.name)) s = s.pipeThrough(new DecompressionStream("gzip"));
+    const j = JSON.parse(await new Response(s).text());
+    if (!j || !j.collections || !j.meta) throw new Error("Ce fichier n'est pas une sauvegarde Allo360.");
+    return j;
+  }
+  async function pick(f) {
+    B.file = null; B.info = null; B.msg = "Lecture du fichier…"; render();
+    try { const j = await readFile(f); B.file = j; B.info = { name: f.name, size: f.size, le: j.meta.le, src: j.meta.source, cols: Object.entries(j.collections).map(([c, r]) => [c, r.length]), comptes: (j.comptes || []).length }; B.msg = ""; }
+    catch (e) { B.msg = "⚠ " + (e.message || e); }
+    render();
+  }
+  async function restore() {
+    const j = B.file; if (!j || B.busy) return;
+    const ok = await new Promise(res => {
+      let d = document.getElementById("dlgBak"); if (!d) { d = document.createElement("dialog"); d.id = "dlgBak"; document.body.appendChild(d); }
+      d.innerHTML = `<div class="dlg"><header><h2>Restaurer la sauvegarde ?</h2></header><div class="body"><p style="margin:0 0 8px">Les documents du fichier vont être écrits dans la base <b>${h(CONFIG.supabaseUrl)}</b>. Un document qui existe déjà avec le même identifiant sera remplacé par la version de la sauvegarde.</p><p style="margin:0">Tapez <b>RESTAURER</b> pour confirmer.</p><input id="bakOk" style="width:100%;margin-top:8px" autocomplete="off"></div><footer><button class="btn" id="bakNo">Annuler</button><button class="btn pri" id="bakGo" disabled>Restaurer</button></footer></div>`;
+      const i = d.querySelector("#bakOk"), g = d.querySelector("#bakGo");
+      i.oninput = () => g.disabled = i.value.trim().toUpperCase() !== "RESTAURER";
+      d.querySelector("#bakNo").onclick = () => { d.close(); res(false); }; g.onclick = () => { d.close(); res(true); };
+      d.showModal();
+    });
+    if (!ok) return;
+    B.busy = true; B.log = [];
+    try {
+      const cols = Object.keys(j.collections).sort((a, b) => (a === "config" ? -1 : b === "config" ? 1 : a.localeCompare(b)));
+      let total = 0;
+      for (const c of cols) {
+        const rows = j.collections[c]; let batch = [], size = 0, done = 0;
+        const flush = async () => {
+          if (!batch.length) return;
+          let r = null;
+          for (let t = 0; t < 4; t++) { r = await sb().from("docs").upsert(batch, { onConflict: "collection,id" }); if (!r.error) break; await new Promise(x => setTimeout(x, 2000 * (t + 1))); }
+          if (r.error) throw new Error(`${c} : ${r.error.message}`);
+          done += batch.length; batch = []; size = 0; step(`Écriture de « ${c} » : ${fmt(done)} / ${fmt(rows.length)}`);
+        };
+        for (const [id, data, maj] of rows) {
+          const s = JSON.stringify(data).length; if (size + s > 1500000) await flush();
+          batch.push({ collection: c, id, data, maj: maj || new Date().toISOString() }); size += s;
+        }
+        await flush(); total += done; B.log.push(`${c} : ${fmt(done)} documents`);
+      }
+      try { logEvent("Restauration d'une sauvegarde", B.info.name, `${fmt(total)} documents, sauvegarde du ${new Date(j.meta.le).toLocaleString("fr-FR")}`, "*"); } catch (e) { }
+      B.msg = `✓ Restauration terminée : ${fmt(total)} documents. Rechargez la page.` + ((j.comptes || []).length ? " Vous pouvez maintenant recréer les comptes (bouton ci-dessous)." : "");
+      B.restored = true; try { if (typeof LC !== "undefined" && LC.wipe) await LC.wipe(); } catch (e) { }
+    } catch (e) { console.warn(e); B.msg = "⚠ Restauration interrompue : " + (e.message || e) + ". Vous pouvez la relancer : elle reprend sans créer de doublons."; }
+    B.busy = false; render();
+  }
+  function tempPw() { const a = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"; const v = crypto.getRandomValues(new Uint32Array(12)); return "Allo-" + Array.from(v, x => a[x % a.length]).join(""); }
+  async function recreate() {
+    const j = B.file; if (!j || !(j.comptes || []).length || B.busy) return;
+    B.busy = true; B.log = []; const out = [];
+    try {
+      const ex = await sb().from("comptes").select("email"); const have = new Set((ex.data || []).map(x => String(x.email || "").toLowerCase()));
+      for (const c of j.comptes) {
+        const em = String(c.email || "").toLowerCase(); if (!em || em === CONFIG.ADMIN_EMAIL.toLowerCase()) continue;
+        if (have.has(em)) { B.log.push(`${em} : existe déjà`); continue; }
+        const pw = tempPw();
+        const r = await sb().rpc("admin_creer", { email_in: em, mdp: pw, prenom_in: c.prenom || "", nom_in: c.nom || "", profil: c.p || "none", peut: c.w !== false });
+        if (r.error) { B.log.push(`${em} : ${r.error.message}`); continue; }
+        await sb().from("comptes").update({ fonction: c.fonction ?? null, prod: c.prod ?? null, bloque: !!c.bloque }).eq("id", r.data);
+        out.push({ "Prénom": c.prenom || "", "Nom": c.nom || "", "Identifiant": em, "Profil": c.p, "Mot de passe provisoire": pw });
+        step(`Comptes recréés : ${out.length}`);
+      }
+      if (out.length) await saveXlsx(`Allo360_comptes_recrees_${stamp()}.xlsx`, [["Comptes", out]]);
+      try { logEvent("Comptes recréés après restauration", `${out.length} comptes`, "", "*"); } catch (e) { }
+      B.msg = out.length ? `✓ ${out.length} comptes recréés. Le fichier Excel des mots de passe provisoires vient d'être téléchargé : gardez-le pour vous et donnez à chacun son mot de passe.` : "Aucun compte à recréer : ils existent déjà dans cette base.";
+    } catch (e) { B.msg = "⚠ " + (e.message || e); }
+    B.busy = false; render();
+  }
+
+  function render() {
+    const tab = document.getElementById("tab-mon"); if (!tab) return;
+    let el = document.getElementById("bakBody");
+    if (!isAdm() || !sb()) { if (el) el.remove(); return; }
+    if (!el) { el = document.createElement("div"); el.id = "bakBody"; el.style.padding = "0 18px 18px"; tab.appendChild(el); }
+    if (tab.hidden) return;
+    const I = B.info;
+    el.innerHTML = `<div class="card" style="padding:14px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><b>Sauvegarde et restauration</b><span class="muted">copie complète des données sur votre poste, pour repartir sur un autre compte Supabase en cas de blocage</span></div>
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px">
+        <button class="btn pri" id="bakDo" ${B.busy ? "disabled" : ""}>⬇ Sauvegarde complète</button>
+        <label class="fld" style="gap:6px"><input type="checkbox" id="bakImp" ${B.withBak ? "checked" : ""} ${B.busy ? "disabled" : ""}>inclure les copies d'avant import (« importbak », environ 100 Mo de plus, inutiles pour repartir)</label>
+      </div>
+      <p class="note" style="margin:8px 0 0">À faire une fois par semaine et après chaque gros import. Le fichier contient toutes les données, y compris les mots de passe de l'application prestataire : rangez-le dans un endroit sûr (disque ou clé USB personnelle).</p>
+      <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap"><b>Restaurer une sauvegarde</b><input type="file" id="bakFile" accept=".gz,.json" ${B.busy ? "disabled" : ""}></div>
+      ${I ? `<p style="margin:10px 0 4px">Fichier <b>${h(I.name)}</b> (${mo(I.size)}), sauvegarde du <b>${new Date(I.le).toLocaleString("fr-FR", { timeZone: "Africa/Algiers" })}</b> · ${fmt(I.cols.reduce((s, x) => s + x[1], 0))} documents dans ${I.cols.length} collections · ${fmt(I.comptes)} comptes.</p>
+        <p class="muted" style="margin:0 0 8px">Base actuelle : ${h(CONFIG.supabaseUrl)}${I.src && I.src !== CONFIG.supabaseUrl ? ` (la sauvegarde vient de ${h(I.src)})` : ""}</p>
+        <button class="btn pri" id="bakRest" ${B.busy ? "disabled" : ""}>Restaurer les données</button> ${I.comptes ? `<button class="btn" id="bakAcc" ${B.busy ? "disabled" : ""}>Recréer les comptes</button>` : ""}` : ""}
+      ${B.msg ? `<p style="margin:10px 0 0;font-weight:600">${h(B.msg)}</p>` : ""}
+      ${B.log.length ? `<details style="margin-top:6px"><summary class="muted">Détail</summary><div class="muted" style="font-size:13px">${B.log.map(h).join("<br>")}</div></details>` : ""}
+    </div>`;
+    const g = (id, f) => { const x = document.getElementById(id); if (x) f(x); };
+    g("bakDo", x => x.onclick = backup);
+    g("bakImp", x => x.onchange = () => { B.withBak = x.checked; });
+    g("bakFile", x => x.onchange = () => x.files[0] && pick(x.files[0]));
+    g("bakRest", x => x.onclick = restore);
+    g("bakAcc", x => x.onclick = recreate);
+  }
+  window.renderBak = render;
+  const sw = window.switchTab;
+  window.switchTab = switchTab = function (t) { const r = sw.apply(this, arguments); if (t === "mon") setTimeout(render, 0); return r; };
+})();
+</script>
 </body>
 </html>
